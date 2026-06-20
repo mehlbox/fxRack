@@ -495,6 +495,43 @@ function makeSpectro(){
   return fx;
 }
 
+function makeRTA(){
+  // real-time analyzer — analysis only: audio passes straight through, an analyser taps the
+  // input, so dropping it anywhere in the chain shows the spectrum AT THAT POINT. Instantaneous
+  // line (vs the Spectrogram's scrolling history), with decaying peak-hold + a freq/level cursor.
+  const input=ctx.createGain(), output=ctx.createGain();
+  input.connect(output);
+  const an=ctx.createAnalyser(); an.fftSize=8192; an.smoothingTimeConstant=0.7; an.minDecibels=-100; an.maxDecibels=-10;
+  input.connect(an);                       // tap off input (rebuild() never disconnects e.input)
+  const bins=an.frequencyBinCount, buf=new Float32Array(bins), peaks=new Float32Array(bins).fill(-Infinity);
+  let holdOn=true, cv=null, hoverX=null, lockX=null;
+  const fx={type:'rta', title:'Analyzer (RTA)', input, output,
+    controls:[
+      ctrl('Smoothing',0,95,1,70, f.pct, v=>an.smoothingTimeConstant=v/100),
+      ctrl('Floor',-120,-40,1,-100, v=>v+' dB', v=>an.minDecibels=Math.min(v,an.maxDecibels-1)),
+      ctrl('Ceiling',-40,0,1,-10, v=>v+' dB', v=>an.maxDecibels=Math.max(v,an.minDecibels+1)),
+    ],
+    buildBody(el){
+      const bar=document.createElement('div'); bar.className='eqbar';
+      const lbl=document.createElement('span'); lbl.className='lbl'; lbl.textContent='Spectrum · log frequency · hover to read';
+      const sp=document.createElement('span'); sp.style.flex='1';
+      const hb=document.createElement('button'); hb.className='icon'+(holdOn?' on':''); hb.textContent='Peak hold'; hb.title='Decaying peak-hold overlay (click to reset)';
+      hb.onclick=()=>{ holdOn=!holdOn; hb.classList.toggle('on',holdOn); peaks.fill(-Infinity); if(!playing)drawAll(); };
+      bar.append(lbl,sp,hb); el.appendChild(bar);
+      cv=document.createElement('canvas'); cv.width=600; cv.height=220; cv.style.cursor='crosshair'; el.appendChild(cv);
+      const W=cv.width, redraw=()=>{ if(!playing) fx.frame(); };
+      const atX=e=>{ const r=cv.getBoundingClientRect(); return clamp((e.clientX-r.left)*(W/r.width),0,W); };
+      cv.addEventListener('mousemove',e=>{ hoverX=atX(e); redraw(); });
+      cv.addEventListener('mouseleave',()=>{ hoverX=null; redraw(); });
+      cv.addEventListener('click',e=>{ lockX = lockX==null? atX(e) : null; redraw(); });
+      const grid=document.createElement('div'); grid.className='grid'; grid.style.marginTop='12px';
+      fx.controls.forEach(c=>grid.appendChild(buildControl(c))); el.appendChild(grid);
+    },
+    frame(){ if(cv) drawRTA(cv,an,buf,peaks,holdOn, hoverX!=null?hoverX:lockX, playing); }
+  };
+  return fx;
+}
+
 function makeLimiter(){
   // brickwall-style limiter: fast compressor with hard knee + high ratio. place last to catch peaks.
   const input=ctx.createGain(), output=ctx.createGain();
@@ -625,10 +662,230 @@ function makeGate(){
   return fx;
 }
 
+function makeExpander(){
+  // downward expander: the same engine as the gate but with a soft knee and a gentle, user-set
+  // ratio — quiet passages are pushed down (rather than slammed shut), widening dynamic range.
+  // Range caps how deep the expansion goes. Shares the gate's transfer-curve drawing.
+  const e=dynEngine(12,'gain&nbsp;reduction');
+  let cv=null;
+  const fx={type:'expander', title:'Expander', input:e.input, output:e.output,
+    controls:[
+      ctrl('Threshold',-80,0,.5,-40, f.db, e.setTh),
+      ctrl('Ratio',1,8,.1,2, f.x, e.setRatio),          // slope below threshold (gate ≈ 20:1)
+      ctrl('Range',-60,0,1,-30, f.db, e.setRange),       // max downward expansion (depth)
+      ctrl('Release',2,500,1,60, f.ms, e.setReact),
+    ],
+    buildBody(el){
+      const row=document.createElement('div'); row.className='fxrow';
+      const left=document.createElement('div'); left.className='left';
+      cv=document.createElement('canvas'); cv.width=260; cv.height=260; cv.style.maxWidth='260px'; left.appendChild(cv);
+      e.mount(left);            // gain-reduction meter under the transfer curve
+      const right=document.createElement('div'); right.className='right';
+      const grid=document.createElement('div'); grid.className='grid';
+      fx.controls.forEach(c=>grid.appendChild(buildControl(c)));
+      right.appendChild(grid);
+      row.append(left,right); el.appendChild(row);
+    },
+    frame(){ e.frame(); if(cv) drawGate(cv, e.getState(), e.getInDb()); }
+  };
+  return fx;
+}
+
+function makeImager(){
+  // stereo width via mid/side, all native nodes:
+  //   split L/R -> build M=0.5(L+R) and S=0.5(L-R) with summing gains -> scale S by 'width'
+  //   -> recombine L'=M+wS, R'=M-wS -> merge. width 0 = mono, 1 = unchanged, 2 = exaggerated.
+  const input=ctx.createGain(), output=ctx.createGain();
+  const split=ctx.createChannelSplitter(2), merge=ctx.createChannelMerger(2);
+  input.connect(split);
+  const mid=ctx.createGain(); mid.gain.value=0.5;            // M = 0.5(L+R)
+  split.connect(mid,0); split.connect(mid,1);
+  const sideInv=ctx.createGain(); sideInv.gain.value=-1;     // -R
+  const side=ctx.createGain(); side.gain.value=0.5;          // S = 0.5(L-R)
+  split.connect(side,0); split.connect(sideInv,1); sideInv.connect(side);
+  const sideW=ctx.createGain(); sideW.gain.value=1;          // width-scaled side
+  side.connect(sideW);
+  const Lsum=ctx.createGain(), Rsum=ctx.createGain(), swInv=ctx.createGain(); swInv.gain.value=-1;
+  mid.connect(Lsum); sideW.connect(Lsum);                    // L' = M + wS
+  mid.connect(Rsum); sideW.connect(swInv); swInv.connect(Rsum);   // R' = M - wS
+  Lsum.connect(merge,0,0); Rsum.connect(merge,0,1);
+  merge.connect(output);
+  // analysis taps off merge (internal node -> rebuild() never severs them) for the goniometer
+  const post=ctx.createChannelSplitter(2);
+  const gL=ctx.createAnalyser(), gR=ctx.createAnalyser(); gL.fftSize=gR.fftSize=2048;
+  merge.connect(post); post.connect(gL,0); post.connect(gR,1);
+  const bL=new Float32Array(gL.fftSize), bR=new Float32Array(gR.fftSize);
+
+  let cv=null, corrCv=null, corr=0;
+  const fx={type:'imager', title:'Stereo Imager', input, output,
+    controls:[ ctrl('Width',0,200,1,100, f.pct, v=>sideW.gain.value=v/100) ],
+    buildBody(el){
+      const row=document.createElement('div'); row.className='fxrow';
+      const left=document.createElement('div'); left.className='left';
+      cv=document.createElement('canvas'); cv.width=260; cv.height=260; cv.style.maxWidth='260px'; left.appendChild(cv);
+      corrCv=document.createElement('canvas'); corrCv.width=260; corrCv.height=34; corrCv.style.maxWidth='260px'; corrCv.style.marginTop='8px'; left.appendChild(corrCv);
+      const right=document.createElement('div'); right.className='right';
+      const grid=document.createElement('div'); grid.className='grid';
+      fx.controls.forEach(c=>grid.appendChild(buildControl(c)));
+      right.appendChild(grid);
+      const note=document.createElement('div'); note.className='small'; note.style.marginTop='12px'; note.style.lineHeight='1.6';
+      note.innerHTML='Dot-cloud = the stereo field.<br>Vertical line ↑ = mono · wide spread = stereo · tilted to the horizontal = out-of-phase.<br>Correlation +1 = mono-safe · 0 = wide · −1 = cancels in mono.';
+      right.appendChild(note);
+      row.append(left,right); el.appendChild(row);
+    },
+    frame(){
+      if(!cv) return;
+      gL.getFloatTimeDomainData(bL); gR.getFloatTimeDomainData(bR);
+      let sLR=0,sLL=0,sRR=0; for(let i=0;i<bL.length;i++){ const l=bL[i],r=bR[i]; sLR+=l*r; sLL+=l*l; sRR+=r*r; }
+      const c=(sLL>1e-7&&sRR>1e-7)? sLR/Math.sqrt(sLL*sRR):0;
+      corr += ((playing?c:0)-corr)*0.2;          // smooth the needle
+      drawGonio(cv,bL,bR,playing); drawCorr(corrCv,corr);
+    }
+  };
+  return fx;
+}
+
+function makeSaturator(){
+  // waveshaper drive — the curve we DRAW is the exact curve the audio passes through.
+  // 'bias' shifts the input before shaping (adds even harmonics); its DC is subtracted so the
+  // output isn't just offset. modes pick the shaping character (smooth / clip / foldback).
+  const input=ctx.createGain(), output=ctx.createGain();
+  const shaper=ctx.createWaveShaper(); shaper.oversample='4x';
+  const post=ctx.createGain();                  // output trim / makeup
+  const wet=ctx.createGain(), dry=ctx.createGain();
+  input.connect(shaper); shaper.connect(post); post.connect(wet); wet.connect(output);
+  input.connect(dry); dry.connect(output);
+  const inTap=ctx.createAnalyser(); inTap.fftSize=1024; input.connect(inTap);                 // input peak -> exercised range
+  const harm=ctx.createAnalyser(); harm.fftSize=4096; harm.smoothingTimeConstant=.6; post.connect(harm);  // harmonic content (off internal node)
+  const inBuf=new Float32Array(inTap.fftSize), harmBuf=new Float32Array(harm.frequencyBinCount);
+
+  let drive=6, bias=0, mode='soft';
+  const N=2048, curve=new Float32Array(N);
+  const shape=x=> mode==='hard'? clamp(x,-1,1) : mode==='fold'? Math.sin(x*1.5) : Math.tanh(x);
+  // drive x, offset by the bias (asymmetry -> even harmonics), subtract the value at x=0 so
+  // silence stays silent, then normalise by the curve's ACTUAL peak so the output spans ~±1.
+  // Normalising by the peak (not the endpoint) is what keeps Hard smooth: its endpoint saturates,
+  // so an endpoint-based norm collapses to ~0 as bias rises and the gain explodes / snaps.
+  const buildCurve=()=>{
+    const k=Math.pow(10,drive/20), b=k*bias, dc=shape(b);
+    let peak=1e-6;
+    for(let i=0;i<N;i++){ const y=shape(k*(i/(N-1)*2-1)+b)-dc; curve[i]=y; const a=y<0?-y:y; if(a>peak)peak=a; }
+    const g=1/peak;
+    for(let i=0;i<N;i++){ const v=curve[i]*g; curve[i]=v>1?1:v<-1?-1:v; }
+    shaper.curve=curve;
+  };
+  buildCurve();
+  const setMix=v=>{ wet.gain.value=v/100; dry.gain.value=1-v/100; };
+  setMix(100);
+
+  let cv=null, hcv=null;
+  const fx={type:'saturator', title:'Saturator', input, output, curve,
+    controls:[
+      ctrl('Drive',0,48,.5,drive, f.db, v=>{drive=v; buildCurve();}),
+      ctrl('Bias',-100,100,1,0, f.pct, v=>{bias=v/100*0.9; buildCurve();}),
+      ctrl('Mix',0,100,1,100, f.pct, setMix),
+      ctrl('Output',-24,12,.5,0, f.db, v=>post.gain.value=Math.pow(10,v/20)),
+    ],
+    buildBody(el){
+      const bar=document.createElement('div'); bar.className='eqbar';
+      const lbl=document.createElement('span'); lbl.className='lbl'; lbl.textContent='Character'; bar.appendChild(lbl);
+      const btns={};
+      [['soft','Soft'],['hard','Hard'],['fold','Fold']].forEach(([m,label])=>{ const b=document.createElement('button'); b.className='bandbtn'+(mode===m?' on':''); b.textContent=label;
+        b.onclick=()=>{ mode=m; Object.values(btns).forEach(x=>x.classList.remove('on')); b.classList.add('on'); buildCurve(); if(!playing)drawAll(); }; btns[m]=b; bar.appendChild(b); });
+      el.appendChild(bar);
+      const row=document.createElement('div'); row.className='fxrow';
+      const left=document.createElement('div'); left.className='left';
+      cv=document.createElement('canvas'); cv.width=240; cv.height=240; cv.style.maxWidth='240px'; left.appendChild(cv);
+      const right=document.createElement('div'); right.className='right';
+      const grid=document.createElement('div'); grid.className='grid';
+      fx.controls.forEach(c=>grid.appendChild(buildControl(c))); right.appendChild(grid);
+      const hl=document.createElement('div'); hl.className='sub'; hl.style.margin='14px 0 6px'; hl.textContent='Harmonic content · output spectrum'; right.appendChild(hl);
+      hcv=document.createElement('canvas'); hcv.width=600; hcv.height=96; right.appendChild(hcv);
+      row.append(left,right); el.appendChild(row);
+    },
+    frame(){
+      let pk=0; if(playing){ inTap.getFloatTimeDomainData(inBuf); for(let i=0;i<inBuf.length;i++){const a=Math.abs(inBuf[i]); if(a>pk)pk=a;} }
+      if(cv) drawSaturator(cv,curve,pk);
+      if(hcv) drawHarmonics(hcv,harm,harmBuf);
+    }
+  };
+  return fx;
+}
+
+function makeMod(){
+  // modulation: flanger (a short LFO-swept delay + feedback = moving comb filter) and phaser
+  // (a cascade of LFO-swept allpass stages + feedback = moving notches). one effect, two modes;
+  // both sub-graphs are built once and the inactive one is muted with a selector gain.
+  const input=ctx.createGain(), output=ctx.createGain();
+  const dry=ctx.createGain(); input.connect(dry); dry.connect(output);
+  // ---- flanger ----
+  const fDelay=ctx.createDelay(0.05); fDelay.delayTime.value=0.0035;
+  const fFb=ctx.createGain(); fFb.gain.value=0;
+  const fWet=ctx.createGain(), fSel=ctx.createGain(); fSel.gain.value=1;
+  input.connect(fDelay); fDelay.connect(fFb); fFb.connect(fDelay);
+  fDelay.connect(fWet); fWet.connect(fSel); fSel.connect(output);
+  const fLfo=ctx.createOscillator(); fLfo.type='sine';
+  const fLfoGain=ctx.createGain(); fLfo.connect(fLfoGain); fLfoGain.connect(fDelay.delayTime); fLfo.start();
+  // ---- phaser ----
+  const STAGES=6, PBASE=900;
+  const aps=[]; let prev=input;
+  for(let i=0;i<STAGES;i++){ const ap=ctx.createBiquadFilter(); ap.type='allpass'; ap.Q.value=0.7; ap.frequency.value=PBASE; prev.connect(ap); prev=ap; aps.push(ap); }
+  const pLast=prev, pWet=ctx.createGain(), pSel=ctx.createGain(); pSel.gain.value=0;
+  pLast.connect(pWet); pWet.connect(pSel); pSel.connect(output);
+  const pFb=ctx.createGain(); pFb.gain.value=0; pLast.connect(pFb); pFb.connect(aps[0]);
+  const pLfo=ctx.createOscillator(); pLfo.type='sine';
+  const pLfoGain=ctx.createGain(); pLfo.connect(pLfoGain); aps.forEach(ap=>pLfoGain.connect(ap.frequency)); pLfo.start();
+
+  let mode='flanger', rate=0.4, depth=60, fb=30, mix=50;
+  const FMOD=0.003, PMOD=750;   // max swing: 3 ms delay / 750 Hz allpass-centre
+  const applyDepth=()=>{ fLfoGain.gain.value=depth/100*FMOD; pLfoGain.gain.value=depth/100*PMOD; };
+  const applyRate =()=>{ fLfo.frequency.value=rate; pLfo.frequency.value=rate; };
+  const applyFb   =()=>{ const g=fb/100*0.9; fFb.gain.value=g; pFb.gain.value=g; };
+  const applyMix  =()=>{ fWet.gain.value=mix/100; pWet.gain.value=mix/100; dry.gain.value=1-mix/100; };
+  applyDepth(); applyRate(); applyFb(); applyMix();
+  const setMode=m=>{ mode=m; const fl=m==='flanger'; fSel.gain.value=fl?1:0; pSel.gain.value=fl?0:1; };
+
+  // viz phase integrator: mirrors the oscillators (the modulated AudioParam value can't be read back)
+  let phase=0, lastT=0, cv=null;
+  const fx={type:'mod', title:'Modulation', input, output,
+    controls:[
+      ctrl('Rate',0.05,6,.01,rate, v=>v.toFixed(2)+' Hz', v=>{rate=v; applyRate();}),
+      ctrl('Depth',0,100,1,depth, f.pct, v=>{depth=v; applyDepth();}),
+      ctrl('Feedback',0,95,1,fb, f.pct, v=>{fb=v; applyFb();}),
+      ctrl('Mix',0,100,1,mix, f.pct, v=>{mix=v; applyMix();}),
+    ],
+    buildBody(el){
+      const bar=document.createElement('div'); bar.className='eqbar';
+      const lbl=document.createElement('span'); lbl.className='lbl'; lbl.textContent='Mode'; bar.appendChild(lbl);
+      const btns={};
+      [['flanger','Flanger'],['phaser','Phaser']].forEach(([m,label])=>{ const b=document.createElement('button'); b.className='bandbtn'+(mode===m?' on':''); b.textContent=label;
+        b.onclick=()=>{ setMode(m); Object.values(btns).forEach(x=>x.classList.remove('on')); b.classList.add('on'); if(!playing)drawAll(); }; btns[m]=b; bar.appendChild(b); });
+      const sp=document.createElement('span'); sp.style.flex='1'; bar.appendChild(sp);
+      const tip=document.createElement('span'); tip.className='lbl'; tip.style.textTransform='none'; tip.style.letterSpacing='0'; tip.textContent='notches sweep with the LFO'; bar.appendChild(tip);
+      el.appendChild(bar);
+      cv=document.createElement('canvas'); cv.width=600; cv.height=150; el.appendChild(cv);
+      const grid=document.createElement('div'); grid.className='grid'; grid.style.marginTop='12px';
+      fx.controls.forEach(c=>grid.appendChild(buildControl(c))); el.appendChild(grid);
+    },
+    frame(){
+      const now=ctx.currentTime, dt=clamp(now-lastT,0,0.1); lastT=now;
+      if(playing) phase+=2*Math.PI*rate*dt;
+      if(cv) drawMod(cv, mode, {lfo:Math.sin(phase), depth:depth/100, fb:fb/100*0.9, mix:mix/100,
+        fBase:0.0035, fMod:FMOD, pBase:PBASE, pMod:PMOD, stages:STAGES});
+    }
+  };
+  return fx;
+}
+
 const FACTORY={eq:makeEQ, geq:()=>makeGEQ(GEQ10,1.4,'Graphic EQ · 10','geq'), geq31:()=>makeGEQ(GEQ31,4.3,'Graphic EQ · 31','geq31'),
-  comp:makeComp, gate:makeGate, deess:makeDeess, delay:makeDelay, reverb:makeReverb,
-  limiter:makeLimiter, spectro:makeSpectro, util:makeUtil};
-const PALETTE=[['eq','EQ'],['geq','GEQ 10'],['geq31','GEQ 31'],['comp','Comp'],['gate','Gate'],['deess','De-esser'],['delay','Delay'],['reverb','Reverb'],['limiter','Limiter'],['spectro','Spectrogram'],['util','Gain / Pan']];
+  comp:makeComp, gate:makeGate, expander:makeExpander, deess:makeDeess, saturator:makeSaturator, delay:makeDelay, mod:makeMod, reverb:makeReverb,
+  imager:makeImager, limiter:makeLimiter, rta:makeRTA, spectro:makeSpectro, util:makeUtil};
+const PALETTE_GROUPS=[
+  ['EQ & Dynamics',      [['eq','EQ'],['geq','GEQ 10'],['geq31','GEQ 31'],['comp','Comp'],['gate','Gate'],['expander','Expander'],['deess','De-esser'],['limiter','Limiter']]],
+  ['Effects',            [['saturator','Drive'],['delay','Delay'],['mod','Mod'],['reverb','Reverb']]],
+  ['Analysis & Utility', [['rta','RTA'],['spectro','Spectrogram'],['imager','Imager'],['util','Gain / Pan']]],
+];
+const PALETTE=PALETTE_GROUPS.flatMap(([,items])=>items);   // flat list for the per-type / total limit checks
 
 // ============================================================ chain management
 const MAX_TOTAL=10;     // most effects allowed in the whole chain
@@ -981,13 +1238,144 @@ function drawReverb(cv,pre,T,dec,build){
   g.fillText(T.toFixed(2)+' s decay'+(pre>0?'  ·  '+Math.round(pre*1000)+' ms pre':'')+(build>0?'  ·  '+Math.round(build*1000)+' ms build':''), 6, 12);
 }
 
+// ============================================================ stereo goniometer (rotated Lissajous: mono = vertical line)
+function drawGonio(cv,L,R,live){
+  const g=cv.getContext('2d'), w=cv.width, h=cv.height, cx=w/2, cy=h/2, R0=Math.min(cx,cy)-6;
+  if(live){ g.fillStyle='rgba(10,13,18,0.30)'; g.fillRect(0,0,w,h); }   // phosphor persistence trail
+  else g.clearRect(0,0,w,h);
+  g.strokeStyle='#1c232d'; g.lineWidth=1;
+  g.beginPath(); g.moveTo(cx,cy-R0); g.lineTo(cx,cy+R0); g.moveTo(cx-R0,cy); g.lineTo(cx+R0,cy);  // M (vertical) / S (horizontal)
+  g.moveTo(cx-R0*0.7,cy-R0*0.7); g.lineTo(cx+R0*0.7,cy+R0*0.7); g.moveTo(cx+R0*0.7,cy-R0*0.7); g.lineTo(cx-R0*0.7,cy+R0*0.7); g.stroke();
+  g.strokeStyle='#161d27'; g.beginPath(); g.arc(cx,cy,R0,0,7); g.stroke();
+  g.fillStyle='#5b6675'; g.font='9px system-ui';
+  g.fillText('M',cx+4,cy-R0+11); g.fillText('+S',cx+R0-15,cy-4);
+  g.fillText('L',cx-R0+3,cy-R0+11); g.fillText('R',cx+R0-9,cy-R0+11);
+  if(!live) return;
+  const s=R0*0.48;                                  // L=R=1 -> top edge; L=1,R=-1 -> right edge
+  g.fillStyle='rgba(79,195,247,0.55)';
+  for(let i=0;i<L.length;i++){ const x=cx+(R[i]-L[i])*s, y=cy-(L[i]+R[i])*s; g.fillRect(x,y,1.4,1.4); }
+}
+// phase-correlation strip: +1 (mono-safe) .. 0 (wide) .. -1 (cancels)
+function drawCorr(cv,corr){
+  const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
+  const pad=4, x0=pad, x1=w-pad, mid=(x0+x1)/2, y=h-11;
+  const xOf=v=>mid+v*(x1-mid);
+  g.fillStyle='rgba(239,83,80,0.16)'; g.fillRect(x0,y-6,mid-x0,12);
+  g.fillStyle='rgba(102,187,106,0.16)'; g.fillRect(mid,y-6,x1-mid,12);
+  g.strokeStyle='#2b333f'; g.strokeRect(x0,y-6,x1-x0,12);
+  g.strokeStyle='#5b6675'; g.beginPath(); g.moveTo(mid,y-8); g.lineTo(mid,y+8); g.stroke();
+  const nx=xOf(clamp(corr,-1,1)); g.fillStyle=corr<0?'#ef5350':'#66bb6a';
+  g.beginPath(); g.moveTo(nx,y-8); g.lineTo(nx-4,y-15); g.lineTo(nx+4,y-15); g.closePath(); g.fill();
+  g.fillStyle='#5b6675'; g.font='9px system-ui'; g.fillText('-1',x0,9); g.fillText('correlation',mid-30,9); g.fillText('+1',x1-12,9);
+  g.fillStyle='#e6edf3'; g.font='10px system-ui'; g.fillText(corr.toFixed(2),mid-9,h-1);
+}
+
+// ============================================================ saturator transfer curve (the exact waveshaper curve)
+function drawSaturator(cv,curve,pk){
+  const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
+  const xOf=x=>(x+1)/2*w, yOf=y=>h-(y+1)/2*h;       // -1..1 -> px
+  g.strokeStyle='#1c232d'; g.lineWidth=1;
+  for(let v=-1;v<=1.001;v+=0.5){ const x=xOf(v); g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); const y=yOf(v); g.beginPath();g.moveTo(0,y);g.lineTo(w,y);g.stroke(); }
+  g.fillStyle='#5b6675'; g.font='9px system-ui'; g.fillText('input →',w-44,h-4); g.save(); g.translate(9,44); g.rotate(-Math.PI/2); g.fillText('output →',0,0); g.restore();
+  g.strokeStyle='#3a4654'; g.setLineDash([4,4]); g.beginPath(); g.moveTo(xOf(-1),yOf(-1)); g.lineTo(xOf(1),yOf(1)); g.stroke(); g.setLineDash([]);  // 1:1 reference
+  if(pk>0.001){ g.fillStyle='rgba(79,195,247,0.08)'; g.fillRect(xOf(-pk),0,xOf(pk)-xOf(-pk),h);   // exercised input range
+    g.strokeStyle='rgba(79,195,247,.3)'; [pk,-pk].forEach(v=>{ const x=xOf(v); g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); }); }
+  g.strokeStyle='#ffb74d'; g.lineWidth=2; g.beginPath();
+  const N=curve.length;
+  for(let i=0;i<N;i++){ const x=i/(N-1)*2-1, px=xOf(x), py=yOf(clamp(curve[i],-1.1,1.1)); i?g.lineTo(px,py):g.moveTo(px,py); }
+  g.stroke();
+}
+// live output spectrum — harmonics stack up as you drive (even harmonics appear with bias)
+function drawHarmonics(cv,an,buf){
+  const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
+  const fs=ctx.sampleRate, fmin=20, fmax=fmax2(fs), xOf=fr=>log10(fr/fmin)/log10(fmax/fmin)*w;
+  g.strokeStyle='#1c232d'; g.fillStyle='#5b6675'; g.font='9px system-ui'; g.lineWidth=1;
+  [100,1000,10000].forEach(fr=>{ if(fr>fmax)return; const x=xOf(fr); g.beginPath();g.moveTo(x,0);g.lineTo(x,h-11);g.stroke(); g.fillText(fr>=1000?(fr/1000)+'k':fr,x+2,h-2); });
+  if(!playing) return;
+  an.getFloatFrequencyData(buf); const bins=an.frequencyBinCount;
+  const yOf=v=>clamp(h-((v+100)/100)*h,0,h);
+  g.fillStyle='rgba(255,183,77,0.16)'; g.beginPath(); g.moveTo(xOf(fmin),h); let started=false;
+  for(let i=1;i<bins;i++){ const fr=i*fs/an.fftSize; if(fr<fmin||fr>fmax)continue; const x=xOf(fr),y=yOf(buf[i]); g.lineTo(x,y); started=true; }
+  if(started){ g.lineTo(xOf(fmax),h); g.closePath(); g.fill(); }
+  g.strokeStyle='#ffb74d'; g.lineWidth=1.3; g.beginPath(); started=false;
+  for(let i=1;i<bins;i++){ const fr=i*fs/an.fftSize; if(fr<fmin||fr>fmax)continue; const x=xOf(fr),y=yOf(buf[i]); started?g.lineTo(x,y):(g.moveTo(x,y),started=true); }
+  g.stroke();
+}
+
+// ============================================================ modulation: live comb / phaser response with sweeping notches
+function drawMod(cv,mode,p){
+  const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
+  const fs=ctx.sampleRate, fmin=20, fmax=fmax2(fs), xOf=fr=>log10(fr/fmin)/log10(fmax/fmin)*w;
+  const dbTop=6, dbBot=-30, yOf=db=>clamp((dbTop-db)/(dbTop-dbBot)*h,0,h);
+  g.strokeStyle='#1c232d'; g.fillStyle='#5b6675'; g.font='9px system-ui'; g.lineWidth=1;
+  [0,-6,-12,-18,-24].forEach(db=>{ const y=yOf(db); g.beginPath();g.moveTo(0,y);g.lineTo(w,y);g.stroke(); g.fillText(db+' dB',3,y-1); });
+  [100,1000,10000].forEach(fr=>{ if(fr>fmax)return; const x=xOf(fr); g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); g.fillText(fr>=1000?(fr/1000)+'k':fr,x+2,h-2); });
+  const wet=p.mix, dryg=1-p.mix, flanger=mode==='flanger';
+  const magdb=fr=>{ let Hr,Hi;
+    if(flanger){ const D=p.fBase+p.lfo*p.depth*p.fMod, wt=2*Math.PI*fr*D, c=Math.cos(wt), s=Math.sin(wt);
+      const dr=1-p.fb*c, di=p.fb*s, dd=dr*dr+di*di;                  // wet = e^{-jωD}/(1 - fb·e^{-jωD})
+      const hr=(c*dr+(-s)*di)/dd, hi=((-s)*dr-c*di)/dd; Hr=dryg+wet*hr; Hi=wet*hi;
+    } else { const f0=p.pBase+p.lfo*p.depth*p.pMod, r=fr/f0, phi=-2*Math.atan2(r/0.7,1-r*r), Phi=p.stages*phi;
+      Hr=dryg+wet*Math.cos(Phi); Hi=wet*Math.sin(Phi);              // allpass mag = 1, notches where Φ ≈ π
+    }
+    return 20*log10(Math.sqrt(Hr*Hr+Hi*Hi)+1e-6);
+  };
+  const N=340, color=flanger?'#4fc3f7':'#b388ff';
+  g.fillStyle=flanger?'rgba(79,195,247,0.13)':'rgba(179,136,255,0.15)';
+  g.beginPath(); g.moveTo(0,h);
+  for(let i=0;i<N;i++){ const fr=fmin*Math.pow(fmax/fmin,i/(N-1)); g.lineTo(xOf(fr),yOf(magdb(fr))); }
+  g.lineTo(w,h); g.closePath(); g.fill();
+  g.strokeStyle=color; g.lineWidth=1.8; g.beginPath();
+  for(let i=0;i<N;i++){ const fr=fmin*Math.pow(fmax/fmin,i/(N-1)), x=xOf(fr), y=yOf(magdb(fr)); i?g.lineTo(x,y):g.moveTo(x,y); }
+  g.stroke();
+}
+
+// ============================================================ RTA: live log-frequency spectrum + decaying peak-hold + cursor
+function drawRTA(cv,an,buf,peaks,holdOn,cursorX,live){
+  const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
+  const fs=ctx.sampleRate, fmin=20, fmax=fmax2(fs), floor=an.minDecibels, ceil=an.maxDecibels;
+  const xOf=fr=>log10(fr/fmin)/log10(fmax/fmin)*w, yOf=db=>clamp(h-(db-floor)/(ceil-floor)*h,0,h);
+  // grid: dB rows (every 12 dB) + frequency marks
+  g.strokeStyle='#1c232d'; g.fillStyle='#5b6675'; g.font='9px system-ui'; g.lineWidth=1;
+  for(let db=Math.ceil(ceil/12)*12; db>=floor; db-=12){ const y=yOf(db); g.beginPath();g.moveTo(0,y);g.lineTo(w,y);g.stroke(); g.fillText(db+' dB',3,y-1); }
+  [50,100,200,500,1000,2000,5000,10000].forEach(fr=>{ if(fr>fmax)return; const x=xOf(fr); g.beginPath();g.moveTo(x,0);g.lineTo(x,h-11);g.stroke(); g.fillText(fr>=1000?(fr/1000)+'k':fr,x+2,h-2); });
+  if(!ctx||!live){ g.fillStyle='#5b6675'; g.font='11px system-ui'; g.fillText('— play to analyze —', w/2-46, h/2); return; }
+  an.getFloatFrequencyData(buf); const bins=an.frequencyBinCount, DECAY=0.4;
+  const trace=fn=>{ let started=false; for(let i=1;i<bins;i++){ const fr=i*fs/an.fftSize; if(fr<fmin||fr>fmax)continue;
+    const y=fn(i); if(y==null)continue; const x=xOf(fr); started?g.lineTo(x,y):(g.moveTo(x,y),started=true); } return started; };
+  // filled spectrum — anchor the polygon to the baseline (first/last bin x) so its bottom edge
+  // stays on h; tracing's own moveTo starts a fresh subpath, which would lift the closing edge.
+  g.fillStyle='rgba(79,195,247,0.12)'; g.beginPath(); let fx0=null,fx1=0;
+  for(let i=1;i<bins;i++){ const fr=i*fs/an.fftSize; if(fr<fmin||fr>fmax)continue; const x=xOf(fr),y=yOf(buf[i]);
+    fx0==null?(fx0=x, g.moveTo(x,h), g.lineTo(x,y)):g.lineTo(x,y); fx1=x; }
+  if(fx0!=null){ g.lineTo(fx1,h); g.closePath(); g.fill(); }
+  // spectrum line
+  g.strokeStyle='#4fc3f7'; g.lineWidth=1.4; g.beginPath(); trace(i=>yOf(buf[i])); g.stroke();
+  // peak-hold (decaying maxima)
+  if(holdOn){ for(let i=0;i<bins;i++){ const v=buf[i]; peaks[i]= v>peaks[i]? v : peaks[i]-DECAY; }
+    g.strokeStyle='rgba(255,202,40,.9)'; g.lineWidth=1; g.beginPath(); trace(i=> peaks[i]<floor? null : yOf(peaks[i])); g.stroke(); }
+  // cursor: vertical line + dot + freq/level readout
+  if(cursorX!=null){ const fr=fmin*Math.pow(fmax/fmin,clamp(cursorX/w,0,1)), bin=clamp(Math.round(fr*an.fftSize/fs),0,bins-1), db=buf[bin];
+    const xx=Math.round(cursorX)+0.5; g.strokeStyle='rgba(255,255,255,.55)'; g.lineWidth=1; g.beginPath(); g.moveTo(xx,0); g.lineTo(xx,h); g.stroke();
+    g.fillStyle='#fff'; g.beginPath(); g.arc(xOf(fr),yOf(db),3,0,7); g.fill();
+    const t=(fr>=1000?(fr/1000).toFixed(2)+' kHz':Math.round(fr)+' Hz')+'  ·  '+(isFinite(db)?db.toFixed(1):'-∞')+' dB';
+    g.font='bold 11px system-ui'; const tw=g.measureText(t).width, tx=clamp(cursorX+6,2,w-tw-6);
+    g.fillStyle='rgba(0,0,0,.72)'; g.fillRect(tx-4,4,tw+8,15); g.fillStyle='#fff'; g.fillText(t,tx,15); }
+}
+
 // ============================================================ helpers + wiring
 function fmtT(s){ s=Math.max(0,s|0); return Math.floor(s/60)+':'+String(s%60).padStart(2,'0'); }
 function esc(s){ return s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 
 // palette
 const paletteBtns={};
-PALETTE.forEach(([t,label])=>{ const b=document.createElement('button'); b.innerHTML='<b>+</b>'+label; b.onclick=()=>addEffect(t); $('palette').appendChild(b); paletteBtns[t]=b; });
+PALETTE_GROUPS.forEach(([cat,items])=>{
+  const grp=document.createElement('div'); grp.className='palgroup';
+  const h=document.createElement('div'); h.className='palcat'; h.textContent=cat; grp.appendChild(h);
+  const rowEl=document.createElement('div'); rowEl.className='palrow';
+  items.forEach(([t,label])=>{ const b=document.createElement('button'); b.innerHTML='<b>+</b>'+label; b.onclick=()=>addEffect(t); rowEl.appendChild(b); paletteBtns[t]=b; });
+  grp.appendChild(rowEl); $('palette').appendChild(grp);
+});
 // disable an effect's palette button once its per-type limit (3) or the total chain limit (10) is hit
 function updatePalette(){
   const full=effects.length>=MAX_TOTAL;
