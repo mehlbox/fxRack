@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>FX Rack — real-time audio effects chain</title>
+<link rel="stylesheet" href="fx_rack.css" />
+</head>
+<body>
+<header>
+  <h1>FX Rack</h1>
+  <span class="tag">real-time audio effects chain · Web Audio API</span>
+</header>
+
+<div class="wrap">
+
+  <!-- FILE + TRANSPORT -->
+  <div class="panel">
+    <div class="row">
+      <div id="drop" class="drop"><b>Drop an audio file</b> or click to browse</div>
+      <button id="play" class="primary" disabled>▶ Play</button>
+      <button id="stop" disabled>■ Stop</button>
+      <label class="small" style="display:flex; align-items:center; gap:6px; cursor:pointer">
+        <input id="loop" type="checkbox" checked /> Loop
+      </label>
+    </div>
+    <input id="file" type="file" accept="audio/*" hidden />
+    <div class="seek">
+      <input id="seek" type="range" min="0" max="1000" value="0" disabled />
+      <span id="time" class="time">0:00 / 0:00</span>
+    </div>
+    <div id="fileinfo" class="small" style="margin-top:8px; display:none"></div>
+  </div>
+
+  <div class="cols">
+    <div>
+      <!-- CHAIN -->
+      <div class="panel">
+        <div class="row between" style="margin-bottom:12px">
+          <p class="sub" style="margin:0">Signal chain &nbsp;<span class="small" style="text-transform:none; letter-spacing:0">input → … → master</span></p>
+          <button id="clear" class="icon">Clear</button>
+        </div>
+        <div id="chain"></div>
+      </div>
+
+      <!-- PALETTE -->
+      <div class="panel">
+        <p class="sub">Add effect</p>
+        <div id="palette" class="palette"></div>
+      </div>
+    </div>
+
+    <!-- MASTER -->
+    <div>
+      <div class="panel">
+        <p class="sub">Master out</p>
+        <label class="ctrl">
+          <div class="top"><span class="name">Output</span><span class="val" id="mgVal">0.0 dB</span></div>
+          <input id="mg" type="range" min="-36" max="12" step="0.5" value="0" />
+        </label>
+
+        <div class="metrow" style="margin-top:14px"><span>L</span><div class="meterbar lvl" style="flex:1"><div id="mL"></div></div><span class="db" id="dbL">-∞</span></div>
+        <div class="metrow"><span>R</span><div class="meterbar lvl" style="flex:1"><div id="mR"></div></div><span class="db" id="dbR">-∞</span></div>
+
+        <p class="sub" style="margin:16px 0 8px">Output spectrum</p>
+        <canvas id="spec" width="600" height="150"></canvas>
+      </div>
+
+      <div class="panel small">
+        <p class="sub">Keys</p>
+        <kbd>Space</kbd> play/pause · <kbd>L</kbd> loop<br><br>
+        Drag effects with the <b>↑ ↓</b> buttons, bypass with <b><svg class="i pw" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 3v7"/><path d="M7.4 6.6a7 7 0 1 0 9.2 0"/></svg></b>, remove with <b>✕</b>. The signal flows top→bottom into the master.
+      </div>
+    </div>
+  </div>
+</div>
+<script src="fx_rack.js"></script>
+</body>
+</html>

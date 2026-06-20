@@ -1,0 +1,32 @@
+services:
+  fxrack:
+    image: nginx:alpine
+    container_name: ${CONTAINER_NAME}
+    restart: always
+    volumes:
+      # Only the public/ folder is served — keeps .env and compose file private
+      - ./public:/usr/share/nginx/html:ro
+      - ./default.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - traefik
+    labels:
+      - "traefik.enable=true"
+
+      # HTTP router (port 80), redirecting to HTTPS
+      - "traefik.http.routers.${CONTAINER_NAME}.rule=${HOST_RULE}"
+      - "traefik.http.routers.${CONTAINER_NAME}.entrypoints=web"
+      - "traefik.http.routers.${CONTAINER_NAME}.middlewares=redirect-to-https"
+      - "traefik.http.middlewares.redirect-to-https.redirectscheme.scheme=https"
+
+      # HTTPS router (TLS via Let's Encrypt, HTTP-01 challenge)
+      - "traefik.http.routers.${CONTAINER_NAME}-secure.rule=${HOST_RULE}"
+      - "traefik.http.routers.${CONTAINER_NAME}-secure.entrypoints=websecure"
+      - "traefik.http.routers.${CONTAINER_NAME}-secure.tls=true"
+      - "traefik.http.routers.${CONTAINER_NAME}-secure.tls.certresolver=myresolver"
+
+      # Internal port served by nginx
+      - "traefik.http.services.${CONTAINER_NAME}.loadbalancer.server.port=80"
+
+networks:
+  traefik:
+    external: true
