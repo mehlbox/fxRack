@@ -123,9 +123,10 @@ function makeEQ(){
     if(!playing) drawAll();
   };
 
+  const outTrim=ctrl('Output',-12,12,.5,0, f.db, v=>output.gain.value=Math.pow(10,v/20));   // overall trim to offset boosts
   let cv=null;
   const fx={type:'eq', title:'Parametric EQ', input, output, bands, rta, rtaOn:true,
-    controls: bands.flatMap(b=>b.controls),    // flattened, for init
+    controls: [...bands.flatMap(b=>b.controls), outTrim],    // flattened, for init
     buildBody(el){
       const pbar=document.createElement('div'); pbar.className='eqbar'; pbar.style.flexWrap='wrap';
       const plbl=document.createElement('span'); plbl.className='lbl'; plbl.textContent='Presets'; pbar.appendChild(plbl);
@@ -186,6 +187,8 @@ function makeEQ(){
         cols.appendChild(col);
       });
       el.appendChild(cols);
+      const orow=document.createElement('div'); orow.className='grid'; orow.style.marginTop='10px';
+      orow.appendChild(buildControl(outTrim)); el.appendChild(orow);
     },
     frame(){ if(cv) drawEQ(cv,bands,fx); }
   };
@@ -254,12 +257,12 @@ function makeDeess(){
   input.connect(bp); bp.connect(rect); rect.connect(det); det.connect(env);
 
   // ---- transfer: band envelope (dB) -> peaking cut (dB, <=0) ----
-  let thDb=-34, ratio=6; const MAXCUT=24;
+  let thDb=-34, ratio=6, maxCut=24;
   const shaper=ctx.createWaveShaper(); shaper.oversample='none';
   const NS=2048, sc=new Float32Array(NS);
   const buildCurve=()=>{ for(let i=0;i<NS;i++){
       const amp=Math.abs(i/(NS-1)*2-1), dB=20*log10(Math.max(1e-6,amp)), x=dB-thDb;
-      sc[i]= x>0 ? -clamp((1-1/ratio)*x, 0, MAXCUT) : 0;       // above threshold: cut grows with the excess
+      sc[i]= x>0 ? -clamp((1-1/ratio)*x, 0, maxCut) : 0;       // above threshold: cut grows with the excess
     } shaper.curve=sc; };
   buildCurve();
   env.connect(shaper); shaper.connect(peak.gain);             // modulate the peaking gain (0 dB at rest)
@@ -268,12 +271,15 @@ function makeDeess(){
   const viz=ctx.createBiquadFilter(); viz.type='peaking'; viz.Q.value=1.6;   // off-graph twin of peak, drawn by drawDeess
 
   const setFreq=v=>{ peak.frequency.value=v; bp.frequency.value=v; };
+  const setReact=ms=>{ env.frequency.value=clamp(1000/(2*Math.PI*ms),1,500); };   // detector smoothing; 1 Hz floor, like the gate/expander
   let cv=null, bar=null, dbEl=null;
   const fx={type:'deess', title:'De-esser', input, output,
     controls:[
       ctrl('Frequency',2000,12000,10,6500, f.hz, setFreq),
       ctrl('Threshold',-60,0,.5,thDb, f.db, v=>{thDb=v; buildCurve();}),
-      ctrl('Amount',1,20,.1,ratio, f.x, v=>{ratio=v; buildCurve();}),
+      ctrl('Ratio',1,20,.1,ratio, f.x, v=>{ratio=v; buildCurve();}),
+      ctrl('Range',3,30,1,24, v=>v+' dB', v=>{maxCut=v; buildCurve();}),  // max attenuation depth (was a hardcoded 24 dB)
+      ctrl('Attack/Release',2,160,1,8, f.ms, setReact),  // symmetric detector — same time for ducking + recovery (bound)
     ],
     buildBody(el){
       const lbl=document.createElement('div'); lbl.className='sub'; lbl.style.margin='0 0 6px';
@@ -287,9 +293,9 @@ function makeDeess(){
     },
     frame(){
       cutTap.getFloatTimeDomainData(cutBuf); let s=0; for(let i=0;i<cutBuf.length;i++)s+=cutBuf[i];
-      const gr = playing ? clamp(-s/cutBuf.length,0,MAXCUT) : 0;   // current cut depth (dB), read off the side-chain
+      const gr = playing ? clamp(-s/cutBuf.length,0,maxCut) : 0;   // current cut depth (dB), read off the side-chain
       if(bar){ bar.style.width=clamp(gr/24*100,0,100)+'%'; dbEl.textContent=gr<0.1?'0 dB':'-'+gr.toFixed(1)+' dB'; }
-      if(cv) drawDeess(cv, viz, peak.frequency.value, gr, MAXCUT);
+      if(cv) drawDeess(cv, viz, peak.frequency.value, gr, maxCut);
     }
   };
   return fx;
@@ -298,19 +304,41 @@ function makeDeess(){
 function makeDelay(){
   const input=ctx.createGain(), output=ctx.createGain();
   const dl=ctx.createDelay(2.0);
+  const fbGain=ctx.createGain(); fbGain.gain.value=0;                 // regeneration (repeats)
+  const tone=ctx.createBiquadFilter(); tone.type='lowpass'; tone.frequency.value=12000; tone.Q.value=0.7;  // damps each repeat
   const wet=ctx.createGain(), dry=ctx.createGain();
-  input.connect(dl); dl.connect(wet); wet.connect(output);   // single delayed tap
+  input.connect(dl); dl.connect(wet); wet.connect(output);   // delayed tap
+  dl.connect(tone); tone.connect(fbGain); fbGain.connect(dl); // feedback loop, damped by the tone filter
   input.connect(dry); dry.connect(output);                   // dry path
   const setMix=v=>{ wet.gain.value=v/100; dry.gain.value=1-v/100; };
   const C=343; // speed of sound (m/s) for ms↔meter conversion
-  let unit='ms';
-  const timeCtrl=ctrl('Time',5,1000,1,320, v=> unit==='ms'? f.ms(v) : (v/1000*C).toFixed(2)+' m', v=>dl.delayTime.value=v/1000);
+  let unit='ms', cv=null, bpmOut=null;
+  const timeCtrl=ctrl('Time',5,2000,1,320, v=> unit==='ms'? f.ms(v) : (v/1000*C).toFixed(2)+' m', v=>dl.delayTime.value=v/1000);
   const fx={type:'delay', title:'Delay', input, output,
     controls:[
       timeCtrl,
+      ctrl('Feedback',0,95,1,35, f.pct, v=>fbGain.gain.value=v/100),
+      ctrl('High cut',500,18000,10,12000, f.hz, v=>tone.frequency.value=v),
       ctrl('Mix',0,100,1,30, f.pct, setMix),
     ],
     buildBody(el){
+      // tempo: tap to set the delay time; the resulting BPM (of a 1/4 note) is shown read-only
+      const sbar=document.createElement('div'); sbar.className='eqbar'; sbar.style.flexWrap='wrap';
+      const slbl=document.createElement('span'); slbl.className='lbl'; slbl.textContent='Sync'; sbar.appendChild(slbl);
+      let taps=[];
+      const tapBtn=document.createElement('button'); tapBtn.className='bandbtn'; tapBtn.textContent='Tap tempo'; tapBtn.title='Tap 2+ times in time to set the delay tempo';
+      tapBtn.style.padding='7px 15px'; tapBtn.style.fontSize='12px'; tapBtn.style.fontWeight='600';
+      tapBtn.onclick=()=>{ const t=performance.now();
+        if(taps.length && t-taps[taps.length-1]>2500) taps=[];      // long gap -> start a fresh count
+        taps.push(t); if(taps.length>6) taps.shift();               // average the most recent taps
+        if(taps.length>=2){ let sum=0; for(let i=1;i<taps.length;i++) sum+=taps[i]-taps[i-1];
+          const ms=sum/(taps.length-1), cbpm=clamp(Math.round(60000/ms),40,240);   // clamp tempo to a sane range
+          setCtrl(timeCtrl, Math.round(clamp(60000/cbpm, timeCtrl.min, timeCtrl.max))); if(!playing)drawAll(); } };
+      sbar.appendChild(tapBtn);
+      bpmOut=document.createElement('span'); bpmOut.className='lbl'; bpmOut.style.textTransform='none'; bpmOut.style.letterSpacing='0'; bpmOut.style.marginLeft='6px'; bpmOut.style.fontSize='13px'; bpmOut.style.fontWeight='600';
+      bpmOut.textContent=Math.round(60/dl.delayTime.value)+' BPM'; sbar.appendChild(bpmOut);
+      el.appendChild(sbar);
+      cv=document.createElement('canvas'); cv.width=600; cv.height=120; cv.style.marginTop='8px'; el.appendChild(cv);
       const grid=document.createElement('div'); grid.className='grid';
       fx.controls.forEach(c=>{
         const cel=buildControl(c);
@@ -322,74 +350,142 @@ function makeDelay(){
         grid.appendChild(cel);
       });
       el.appendChild(grid);
-    }
+    },
+    frame(){ if(bpmOut) bpmOut.textContent=Math.round(60/dl.delayTime.value)+' BPM';
+      if(cv) drawDelay(cv, dl.delayTime.value, fbGain.gain.value, wet.gain.value, tone.frequency.value); }
   };
   return fx;
 }
 
 function makeReverb(){
   const input=ctx.createGain(), output=ctx.createGain();
-  const conv=ctx.createConvolver(), wet=ctx.createGain(), dry=ctx.createGain(), pre=ctx.createDelay(.5);
-  input.connect(pre); pre.connect(conv); conv.connect(wet); wet.connect(output);
+  const convA=ctx.createConvolver(), convB=ctx.createConvolver(), wet=ctx.createGain(), dry=ctx.createGain(), pre=ctx.createDelay(.5);
+  const gA=ctx.createGain(), gB=ctx.createGain(); gA.gain.value=1; gB.gain.value=0; let active='A';   // two IRs crossfaded so changes don't reset the tail
+  // wet tone: low cut (HPF) + high cut (LPF) shape the tail before the width stage
+  const loCut=ctx.createBiquadFilter(); loCut.type='highpass'; loCut.frequency.value=20; loCut.Q.value=0.7;
+  const hiCut=ctx.createBiquadFilter(); hiCut.type='lowpass';  hiCut.frequency.value=20000; hiCut.Q.value=0.7;
+  // stereo width on the wet (mid/side), like the imager
+  const wsplit=ctx.createChannelSplitter(2), wmerge=ctx.createChannelMerger(2);
+  const wmid=ctx.createGain(); wmid.gain.value=0.5;
+  const wsideInv=ctx.createGain(); wsideInv.gain.value=-1;
+  const wside=ctx.createGain(); wside.gain.value=0.5;
+  const wsideW=ctx.createGain(); wsideW.gain.value=1;          // width scale
+  const wLsum=ctx.createGain(), wRsum=ctx.createGain(), wswInv=ctx.createGain(); wswInv.gain.value=-1;
+  input.connect(pre); pre.connect(convA); pre.connect(convB); convA.connect(gA); convB.connect(gB); gA.connect(loCut); gB.connect(loCut); loCut.connect(hiCut); hiCut.connect(wsplit);
+  wsplit.connect(wmid,0); wsplit.connect(wmid,1);
+  wsplit.connect(wside,0); wsplit.connect(wsideInv,1); wsideInv.connect(wside);
+  wside.connect(wsideW);
+  wmid.connect(wLsum); wsideW.connect(wLsum);                  // L' = M + wS
+  wmid.connect(wRsum); wsideW.connect(wswInv); wswInv.connect(wRsum);  // R' = M - wS
+  wLsum.connect(wmerge,0,0); wRsum.connect(wmerge,0,1);
+  wmerge.connect(wet); wet.connect(output);
   input.connect(dry); dry.connect(output);
-  const BUILDMAX=0.12; // s — max diffusion build-up time (at 0% diffusion)
-  const buildTime=d=>(1-d/100)*BUILDMAX;
-  const genIR=(secs,decay,diff)=>{
-    const rate=ctx.sampleRate, len=Math.max(1,Math.floor(secs*rate)), build=Math.max(1,Math.floor(buildTime(diff)*rate));
-    const buf=ctx.createBuffer(2,len,rate);
-    for(let ch=0;ch<2;ch++){ const d=buf.getChannelData(ch);
-      for(let i=0;i<len;i++){ const bu=Math.min(1,i/build); d[i]=(Math.random()*2-1)*Math.pow(1-i/len,decay)*bu; } }
-    conv.buffer=buf;
+  const BUILDMAX=0.12; // s — onset build-up time at Build-up = 100%
+  const buildTime=b=>(b/100)*BUILDMAX;
+  // diffusion = reflection density via velvet noise: high % packs many reflections per second
+  // (smooth wash), low % spaces them out so you hear discrete, grainy early echoes.
+  const genIR=(secs,decay,buildP,diffP,damp)=>{
+    const rate=ctx.sampleRate, len=Math.max(1,Math.floor(secs*rate)), build=Math.max(1,Math.floor(buildTime(buildP)*rate));
+    const buf=ctx.createBuffer(2,len,rate), dAmt=damp/100;
+    const Tmax=Math.max(2,Math.round(rate*0.012));                          // sparsest grid ≈ 12 ms between reflections
+    const Td=Math.max(1,Math.round(Math.pow(Tmax,1-diffP/100))), amp=Math.sqrt(Td);  // grid spacing: 1 (dense) .. Tmax (sparse)
+    for(let ch=0;ch<2;ch++){ const d=buf.getChannelData(ch); let lp=0;
+      for(let cell=0; cell*Td<len; cell++){ const pos=cell*Td + (Td>1?Math.floor(Math.random()*Td):0); if(pos<len) d[pos]=(Math.random()<0.5?-1:1)*amp; }  // one random reflection per grid cell
+      for(let i=0;i<len;i++){ const t=i/len, coef=1-dAmt*t;    // HF damp: one-pole LP whose cutoff falls over the tail (highs die first)
+        lp += (d[i]-lp)*coef;
+        const bu=Math.min(1,i/build); d[i]= lp*Math.pow(1-t,decay)*bu; } }
+    const idle = active==='A'?convB:convA, idleG = active==='A'?gB:gA, actG = active==='A'?gA:gB;
+    idle.buffer = buf;
+    const t=ctx.currentTime, X=0.06;                          // 60 ms crossfade to the new IR (old tail rings through it)
+    idleG.gain.cancelScheduledValues(t); actG.gain.cancelScheduledValues(t);
+    idleG.gain.setValueAtTime(idleG.gain.value, t); idleG.gain.linearRampToValueAtTime(1, t+X);
+    actG.gain.setValueAtTime(actG.gain.value, t);  actG.gain.linearRampToValueAtTime(0, t+X);
+    active = active==='A'?'B':'A';
   };
-  let secs=2.2, decay=3, diff=70;
-  genIR(secs,decay,diff);
+  let secs=2.2, decay=3, bld=30, dif=70, damp=0;   // bld chosen so the default onset matches the prior reverb; HF damp off
+  genIR(secs,decay,bld,dif,damp);
   const setMix=v=>{ wet.gain.value=v/100; dry.gain.value=1-v/100; };
   setMix(28);
-  // named controls so presets can drive them      decay damp diff pre  mix
-  const cDec=ctrl('Decay',0.2,6,.1,secs, f.s, v=>{secs=v;}, v=>genIR(secs,decay,diff));
-  const cDmp=ctrl('Damping',1,8,.1,decay, v=>v.toFixed(1), v=>{decay=v;}, v=>genIR(secs,decay,diff));
-  const cDif=ctrl('Diffusion',0,100,1,diff, f.pct, v=>{diff=v;}, v=>genIR(secs,decay,diff));
+  // named controls so presets can drive them
+  const cDec=ctrl('Decay',0.2,6,.1,secs, f.s, v=>{secs=v;}, v=>genIR(secs,decay,bld,dif,damp));
+  const cDmp=ctrl('Decay curve',1,8,.1,decay, v=>v.toFixed(1), v=>{decay=v;}, v=>genIR(secs,decay,bld,dif,damp));
+  const cHFD=ctrl('HF Damp',0,100,1,damp, f.pct, v=>{damp=v;}, v=>genIR(secs,decay,bld,dif,damp));   // highs decay faster (baked into IR)
+  const cBld=ctrl('Build-up',0,100,1,bld, f.pct, v=>{bld=v;}, v=>genIR(secs,decay,bld,dif,damp));     // onset ramp time (higher = slower swell)
+  const cDif=ctrl('Diffusion',0,100,1,dif, f.pct, v=>{dif=v;}, v=>genIR(secs,decay,bld,dif,damp));     // reflection density (higher = smoother)
   const cPre=ctrl('Pre-delay',0,200,1,15, f.ms, v=>pre.delayTime.value=v/1000);
+  const cLoC=ctrl('Low cut',20,500,1,20, v=> v<=20?'off':f.hz(v), v=>loCut.frequency.value=v);
+  const cHiC=ctrl('High cut',2000,20000,10,20000, v=> v>=20000?'off':f.hz(v), v=>hiCut.frequency.value=v);
+  const cWid=ctrl('Width',0,200,1,100, f.pct, v=>wsideW.gain.value=v/100);
   const cMix=ctrl('Mix',0,100,1,28, f.pct, setMix);
-  const PRESETS=[
-    ['Ambience', 0.5, 5.0, 35,  3, 16],
-    ['Room',     0.9, 4.0, 60,  8, 22],
-    ['Plate',    1.8, 1.6, 92,  4, 30],
-    ['Hall',     2.8, 2.6, 78, 24, 30],
-    ['Cathedral',5.2, 2.2, 70, 45, 36],
+  const PRESETS=[   // name, decay, decay-curve, build-up, pre, mix, diffusion
+    ['Ambience', 0.5, 5.0, 65,  3, 16, 55],
+    ['Room',     0.9, 4.0, 40,  8, 22, 70],
+    ['Plate',    1.8, 1.6,  8,  4, 30, 96],
+    ['Hall',     2.8, 2.6, 22, 24, 30, 85],
+    ['Cathedral',5.2, 2.2, 30, 45, 36, 80],
   ];
   const applyPreset=p=>{
-    setCtrl(cDec,p[1]); setCtrl(cDmp,p[2]); setCtrl(cDif,p[3]); setCtrl(cPre,p[4]); setCtrl(cMix,p[5]);
-    genIR(secs,decay,diff);          // one regen after all values are set
+    setCtrl(cDec,p[1]); setCtrl(cDmp,p[2]); setCtrl(cBld,p[3]); setCtrl(cPre,p[4]); setCtrl(cMix,p[5]); setCtrl(cDif,p[6]);
+    genIR(secs,decay,bld,dif,damp);     // one regen after all values are set
     if(!playing) drawAll();
   };
-  let cv=null;
+  let cv=null, cv2=null, cv3=null;
   const fx={type:'reverb', title:'Reverb', input, output,
-    controls:[cDec,cDmp,cDif,cPre,cMix],
+    controls:[cDec,cDmp,cHFD,cBld,cDif,cPre,cLoC,cHiC,cWid,cMix],
     buildBody(el){
       const bar=document.createElement('div'); bar.className='eqbar'; bar.style.flexWrap='wrap';
       const lbl=document.createElement('span'); lbl.className='lbl'; lbl.textContent='Presets'; bar.appendChild(lbl);
       PRESETS.forEach(p=>{ const b=document.createElement('button'); b.className='bandbtn'; b.textContent=p[0]; b.onclick=()=>applyPreset(p); bar.appendChild(b); });
       el.appendChild(bar);
+      const tlbl=document.createElement('div'); tlbl.className='sub'; tlbl.style.margin='10px 0 4px'; tlbl.textContent='Decay envelope — build-up · decay · diffusion texture'; el.appendChild(tlbl);
       cv=document.createElement('canvas'); cv.width=600; cv.height=120; el.appendChild(cv);
+      const flbl=document.createElement('div'); flbl.className='sub'; flbl.style.margin='10px 0 4px'; flbl.textContent='Wet tone — low/high cut · HF damp'; el.appendChild(flbl);
+      cv2=document.createElement('canvas'); cv2.width=600; cv2.height=110; el.appendChild(cv2);
+      const wlbl=document.createElement('div'); wlbl.className='sub'; wlbl.style.margin='10px 0 4px'; wlbl.textContent='Stereo width'; el.appendChild(wlbl);
+      cv3=document.createElement('canvas'); cv3.width=600; cv3.height=30; el.appendChild(cv3);
       const grid=document.createElement('div'); grid.className='grid'; grid.style.marginTop='12px';
       fx.controls.forEach(c=>grid.appendChild(buildControl(c)));
       el.appendChild(grid);
     },
-    frame(){ if(cv) drawReverb(cv, pre.delayTime.value, secs, decay, buildTime(diff)); }
+    frame(){
+      if(cv) drawReverb(cv, pre.delayTime.value, secs, decay, buildTime(bld), dif);
+      if(cv2) drawReverbFreq(cv2, loCut, hiCut, damp);
+      if(cv3) drawReverbWidth(cv3, wsideW.gain.value*100);
+    }
   };
   return fx;
 }
 
 function makeUtil(){
   const input=ctx.createGain(), output=ctx.createGain(), pan=ctx.createStereoPanner();
-  input.connect(pan); pan.connect(output);
-  return {type:'util', title:'Gain / Pan', input, output,
+  const pol=ctx.createGain();                                  // polarity (±1)
+  input.connect(pol); pol.connect(pan);
+  // stereo path vs mono-sum path, crossfaded by the Mono toggle
+  const stereoG=ctx.createGain(), monoG=ctx.createGain(); monoG.gain.value=0;
+  pan.connect(stereoG); stereoG.connect(output);
+  const msplit=ctx.createChannelSplitter(2), msum=ctx.createGain(); msum.gain.value=0.5;
+  pan.connect(msplit); msplit.connect(msum,0); msplit.connect(msum,1);   // 0.5(L+R) -> mono, upmixed back to both out channels
+  msum.connect(monoG); monoG.connect(output);
+  let inv=false, mono=false;
+  const fx={type:'util', title:'Gain / Pan', input, output,
     controls:[
       ctrl('Gain',-36,12,.5,0, f.db, v=>input.gain.value=Math.pow(10,v/20)),
       ctrl('Pan',-1,1,.01,0, f.pan, v=>pan.pan.value=v),
-    ]
+    ],
+    buildBody(el){
+      const bar=document.createElement('div'); bar.className='eqbar';
+      const mk=(label,on,fn,title)=>{ const b=document.createElement('button'); b.className='bandbtn'+(on?' on':''); b.textContent=label; if(title)b.title=title;
+        b.onclick=()=>b.classList.toggle('on',fn()); return b; };
+      bar.append(
+        mk('∅ Polarity', inv, ()=>{ inv=!inv; pol.gain.value=inv?-1:1; return inv; }, 'Invert phase (180°)'),
+        mk('Mono', mono, ()=>{ mono=!mono; stereoG.gain.value=mono?0:1; monoG.gain.value=mono?1:0; return mono; }, 'Sum L+R to mono')
+      );
+      el.appendChild(bar);
+      const grid=document.createElement('div'); grid.className='grid'; grid.style.marginTop='12px';
+      fx.controls.forEach(c=>grid.appendChild(buildControl(c))); el.appendChild(grid);
+    }
   };
+  return fx;
 }
 
 const GEQ10=[31,63,125,250,500,1000,2000,4000,8000,16000];
@@ -405,9 +501,10 @@ function makeGEQ(FREQS,Q,title,type){
   prev.connect(output);
   const compact=FREQS.length>16;
   const bands=FREQS.map((fr,i)=>({fr, node:nodes[i], c:ctrl('',-12,12,.5,0, f.db, v=>nodes[i].gain.value=v)}));
+  const outTrim=ctrl('Output',-12,12,.5,0, f.db, v=>output.gain.value=Math.pow(10,v/20));   // overall trim to offset boosts
   let cv=null;
   const fx={type, title, input, output,
-    controls: bands.map(b=>b.c),
+    controls: [...bands.map(b=>b.c), outTrim],
     buildBody(el){
       const bar=document.createElement('div'); bar.className='eqbar';
       const lbl=document.createElement('span'); lbl.className='lbl'; lbl.textContent=FREQS.length+'-band · double-click a fader to reset';
@@ -427,6 +524,8 @@ function makeGEQ(FREQS,Q,title,type){
         col.append(val,inp,lab); row.appendChild(col); els.push({inp,val});
       });
       el.appendChild(row);
+      const orow=document.createElement('div'); orow.className='grid'; orow.style.marginTop='10px';
+      orow.appendChild(buildControl(outTrim)); el.appendChild(orow);
       flat.onclick=()=>{ bands.forEach((b,i)=>{ b.c.value=0; b.node.gain.value=0; els[i].inp.value=0; if(!compact) els[i].val.textContent='0'; }); if(!playing)drawAll(); };
     },
     frame(){ if(cv) drawGEQ(cv,nodes); }
@@ -504,19 +603,21 @@ function makeRTA(){
   const an=ctx.createAnalyser(); an.fftSize=8192; an.smoothingTimeConstant=0.7; an.minDecibels=-100; an.maxDecibels=-10;
   input.connect(an);                       // tap off input (rebuild() never disconnects e.input)
   const bins=an.frequencyBinCount, buf=new Float32Array(bins), peaks=new Float32Array(bins).fill(-Infinity);
-  let holdOn=true, cv=null, hoverX=null, lockX=null;
+  const peakHold=new Float32Array(bins);   // per-bin seconds left to hold a peak before it falls
+  let holdOn=true, cv=null, hoverX=null, lockX=null, lastT=0, tilt=0;
   const fx={type:'rta', title:'Analyzer (RTA)', input, output,
     controls:[
       ctrl('Smoothing',0,95,1,70, f.pct, v=>an.smoothingTimeConstant=v/100),
       ctrl('Floor',-120,-40,1,-100, v=>v+' dB', v=>an.minDecibels=Math.min(v,an.maxDecibels-1)),
       ctrl('Ceiling',-40,0,1,-10, v=>v+' dB', v=>an.maxDecibels=Math.max(v,an.minDecibels+1)),
+      ctrl('Tilt',0,6,.5,0, v=> v? '+'+v.toFixed(1)+' dB/oct':'off', v=>{tilt=v;}),   // display slope; ~4.5 reads pink noise flat
     ],
     buildBody(el){
       const bar=document.createElement('div'); bar.className='eqbar';
       const lbl=document.createElement('span'); lbl.className='lbl'; lbl.textContent='Spectrum · log frequency · hover to read';
       const sp=document.createElement('span'); sp.style.flex='1';
       const hb=document.createElement('button'); hb.className='icon'+(holdOn?' on':''); hb.textContent='Peak hold'; hb.title='Decaying peak-hold overlay (click to reset)';
-      hb.onclick=()=>{ holdOn=!holdOn; hb.classList.toggle('on',holdOn); peaks.fill(-Infinity); if(!playing)drawAll(); };
+      hb.onclick=()=>{ holdOn=!holdOn; hb.classList.toggle('on',holdOn); peaks.fill(-Infinity); peakHold.fill(0); if(!playing)drawAll(); };
       bar.append(lbl,sp,hb); el.appendChild(bar);
       cv=document.createElement('canvas'); cv.width=600; cv.height=220; cv.style.cursor='crosshair'; el.appendChild(cv);
       const W=cv.width, redraw=()=>{ if(!playing) fx.frame(); };
@@ -527,7 +628,8 @@ function makeRTA(){
       const grid=document.createElement('div'); grid.className='grid'; grid.style.marginTop='12px';
       fx.controls.forEach(c=>grid.appendChild(buildControl(c))); el.appendChild(grid);
     },
-    frame(){ if(cv) drawRTA(cv,an,buf,peaks,holdOn, hoverX!=null?hoverX:lockX, playing); }
+    frame(){ if(!cv) return; const now=ctx.currentTime, dt=clamp(now-lastT,0,0.1); lastT=now;
+      drawRTA(cv,an,buf,peaks,peakHold,holdOn, hoverX!=null?hoverX:lockX, playing, dt, tilt); }
   };
   return fx;
 }
@@ -537,12 +639,14 @@ function makeLimiter(){
   const input=ctx.createGain(), output=ctx.createGain();
   const lim=ctx.createDynamicsCompressor();
   lim.knee.value=0; lim.ratio.value=20; lim.attack.value=.002; lim.release.value=.12;
+  const inGain=ctx.createGain();                    // drive level into the fixed ceiling (loudness)
   const inTap=ctx.createAnalyser(); inTap.fftSize=1024;
-  input.connect(inTap); input.connect(lim); lim.connect(output);
+  input.connect(inGain); inGain.connect(inTap); inGain.connect(lim); lim.connect(output);   // meter the driven level
   let cv=null, bar=null, dbEl=null, inDb=-120, lastT=0;   // inDb = ballistic operating-point level
   const fx={type:'limiter', title:'Limiter', input, output, comp:lim,
     controls:[
-      ctrl('Ceiling',-24,0,.1,-0.3, f.db, v=>lim.threshold.value=v),
+      ctrl('Gain',0,24,.5,0, f.db, v=>inGain.gain.value=Math.pow(10,v/20)),   // input drive into the ceiling
+      ctrl('Threshold',-24,0,.1,-0.3, f.db, v=>lim.threshold.value=v),
       ctrl('Release',10,500,1,120, f.ms, v=>lim.release.value=v/1000),
     ],
     buildBody(el){
@@ -595,8 +699,8 @@ function dynEngine(knee, meterLabel){
   input.connect(rect); rect.connect(det); det.connect(env); env.connect(shaper); shaper.connect(vca.gain);
   const ctlTap=ctx.createAnalyser(); ctlTap.fftSize=256; shaper.connect(ctlTap);   // tap control for the meter
   const ctlBuf=new Float32Array(ctlTap.fftSize);
-  const envTap=ctx.createAnalyser(); envTap.fftSize=256; env.connect(envTap);      // tap the detector envelope to plot the live input-level dot
-  const envBuf=new Float32Array(envTap.fftSize);
+  const inTap=ctx.createAnalyser(); inTap.fftSize=1024; input.connect(inTap);      // input peak, for the ballistic operating-point dot
+  const inBuf=new Float32Array(inTap.fftSize);
 
   // ---- expansion transfer curve:  envelope amplitude -> gain (0..1) ----
   let thDb=-45, rangeDb=-16, ratio=3;
@@ -613,19 +717,35 @@ function dynEngine(knee, meterLabel){
     shaper.curve=sc;
   };
   buildCurve();
-  const setReact=ms=>{ env.frequency.value=clamp(1000/(2*Math.PI*ms),0.4,500); };  // ms -> cutoff Hz
+  // "Release" sets the detector smoothing. Floor the cutoff at 1 Hz: a sub-Hz biquad on a
+  // 44/48 kHz stream is ill-conditioned (slow DC drift) and so sluggish it latches near the
+  // loud level — which is what used to drag the operating point up to the top-right corner.
+  let relMs=25;
+  const setReact=ms=>{ relMs=ms; env.frequency.value=clamp(1000/(2*Math.PI*ms),1,500); };  // ms -> cutoff Hz
   const setMix=v=>{ wet.gain.value=v/100; dry.gain.value=1-v/100; };
   setReact(25); setMix(100);
 
+  // operating-point follower: symmetric one-pole matching the biquad detector that drives the gain,
+  // so the dot moves the way the audio actually does. converges to the input peak, never drifts past it.
+  let opDb=-120, lastT=0;
   let bar=null, dbEl=null;
   return { input, output,
     setTh:v=>{thDb=v; buildCurve();}, setRange:v=>{rangeDb=v; buildCurve();}, setRatio:v=>{ratio=v; buildCurve();},
     setReact, setMix,
     // current transfer-curve parameters, for the visualizer
     getState:()=>({thDb,rangeDb,ratio,knee}),
-    // smoothed detector envelope as a dB level (same domain the transfer curve is evaluated in)
-    getInDb(){ if(!playing) return -120; envTap.getFloatTimeDomainData(envBuf);
-      let s=0; for(let i=0;i<envBuf.length;i++)s+=Math.max(0,envBuf[i]); return 20*log10(s/envBuf.length+1e-9); },
+    // live operating-point level (dB), smoothed the same (symmetric) way as the gain detector
+    // so the dot reflects the actual audio — and never latches in the corner
+    getInDb(){
+      if(!playing){ opDb=-120; lastT=ctx.currentTime; return -120; }
+      inTap.getFloatTimeDomainData(inBuf);
+      let p=0; for(let i=0;i<inBuf.length;i++){ const a=Math.abs(inBuf[i]); if(a>p)p=a; }
+      const target=20*log10(p+1e-9);
+      const now=ctx.currentTime, dt=clamp(now-lastT,0,0.1); lastT=now;
+      const tau = relMs/1000;     // symmetric: attack and release are bound to the one knob, like the audio
+      opDb += (target-opDb) * (tau>0 ? 1-Math.exp(-dt/tau) : 1);
+      return opDb;
+    },
     mount(el){ const w=document.createElement('div'); w.className='metrow'; w.style.marginTop='10px';
       w.innerHTML='<span style="width:auto">'+meterLabel+'</span><div class="meterbar gr" style="flex:1"><div></div></div><span class="db"></span>';
       el.appendChild(w); bar=w.querySelector('.meterbar>div'); dbEl=w.querySelector('.db'); },
@@ -644,7 +764,7 @@ function makeGate(){
     controls:[
       ctrl('Threshold',-80,0,.5,-45, f.db, e.setTh),
       ctrl('Range',-80,0,1,-60, f.db, e.setRange),      // depth of cut (−80 ≈ full mute)
-      ctrl('Release',2,500,1,15, f.ms, e.setReact),
+      ctrl('Attack/Release',2,160,1,15, f.ms, e.setReact),  // one symmetric detector smooths both ways (bound); capped at ~160 ms (1 Hz floor)
     ],
     buildBody(el){
       const row=document.createElement('div'); row.className='fxrow';
@@ -673,7 +793,7 @@ function makeExpander(){
       ctrl('Threshold',-80,0,.5,-40, f.db, e.setTh),
       ctrl('Ratio',1,8,.1,2, f.x, e.setRatio),          // slope below threshold (gate ≈ 20:1)
       ctrl('Range',-60,0,1,-30, f.db, e.setRange),       // max downward expansion (depth)
-      ctrl('Release',2,500,1,60, f.ms, e.setReact),
+      ctrl('Attack/Release',2,160,1,60, f.ms, e.setReact),  // one symmetric detector smooths both ways (bound); capped at ~160 ms (1 Hz floor)
     ],
     buildBody(el){
       const row=document.createElement('div'); row.className='fxrow';
@@ -704,11 +824,13 @@ function makeImager(){
   const side=ctx.createGain(); side.gain.value=0.5;          // S = 0.5(L-R)
   split.connect(side,0); split.connect(sideInv,1); sideInv.connect(side);
   const sideW=ctx.createGain(); sideW.gain.value=1;          // width-scaled side
-  side.connect(sideW);
+  const sideHP=ctx.createBiquadFilter(); sideHP.type='highpass'; sideHP.frequency.value=20; sideHP.Q.value=0.7;  // bass-mono: remove side below cutoff
+  side.connect(sideHP); sideHP.connect(sideW);
   const Lsum=ctx.createGain(), Rsum=ctx.createGain(), swInv=ctx.createGain(); swInv.gain.value=-1;
   mid.connect(Lsum); sideW.connect(Lsum);                    // L' = M + wS
   mid.connect(Rsum); sideW.connect(swInv); swInv.connect(Rsum);   // R' = M - wS
-  Lsum.connect(merge,0,0); Rsum.connect(merge,0,1);
+  const Lbal=ctx.createGain(), Rbal=ctx.createGain();        // L/R balance trim
+  Lsum.connect(Lbal); Lbal.connect(merge,0,0); Rsum.connect(Rbal); Rbal.connect(merge,0,1);
   merge.connect(output);
   // analysis taps off merge (internal node -> rebuild() never severs them) for the goniometer
   const post=ctx.createChannelSplitter(2);
@@ -718,7 +840,11 @@ function makeImager(){
 
   let cv=null, corrCv=null, corr=0;
   const fx={type:'imager', title:'Stereo Imager', input, output,
-    controls:[ ctrl('Width',0,200,1,100, f.pct, v=>sideW.gain.value=v/100) ],
+    controls:[
+      ctrl('Width',0,200,1,100, f.pct, v=>sideW.gain.value=v/100),
+      ctrl('Bass mono',20,500,1,20, v=> v<=20?'off':f.hz(v), v=>sideHP.frequency.value=v),   // mono below this freq
+      ctrl('Balance',-1,1,.01,0, f.pan, v=>{ Lbal.gain.value=v<=0?1:1-v; Rbal.gain.value=v>=0?1:1+v; }),
+    ],
     buildBody(el){
       const row=document.createElement('div'); row.className='fxrow';
       const left=document.createElement('div'); left.className='left';
@@ -745,6 +871,28 @@ function makeImager(){
   return fx;
 }
 
+// WaveShaper oversampling (2x/4x) adds latency on the processed path — the up/down-sampling FIRs —
+// while a plain gain (dry) path has none, so blending them comb-filters. The amount is
+// implementation-defined, so measure it once per context: push a unit impulse through an identical
+// 4x shaper offline; the impulse's peak position is the group delay. Cached as a promise.
+let _osLatencyP=null;
+function wsOversampleLatency(){
+  if(_osLatencyP) return _osLatencyP;
+  const sr=ctx.sampleRate, len=4096, off=new OfflineAudioContext(1,len,sr);
+  const ib=off.createBuffer(1,len,sr); ib.getChannelData(0)[0]=0.5;          // small impulse -> stays in the curve's linear region
+  const src=off.createBufferSource(); src.buffer=ib;
+  const ws=off.createWaveShaper(); ws.oversample='4x';
+  const c=new Float32Array(2048); for(let i=0;i<2048;i++) c[i]=i/2047*2-1;   // identity curve: pass-through, same latency
+  ws.curve=c; src.connect(ws); ws.connect(off.destination); src.start();
+  _osLatencyP=off.startRendering().then(b=>{ const d=b.getChannelData(0);
+    let pi=0,pv=0; for(let i=0;i<d.length;i++){ const a=d[i]<0?-d[i]:d[i]; if(a>pv){pv=a;pi=i;} }
+    const y0=pi>0?Math.abs(d[pi-1]):0, y2=pi<d.length-1?Math.abs(d[pi+1]):0;  // parabolic sub-sample peak refine
+    const den=y0-2*pv+y2, frac=den? (y0-y2)/(2*den) : 0;
+    return (pi+frac)/sr;
+  }).catch(()=>0);
+  return _osLatencyP;
+}
+
 function makeSaturator(){
   // waveshaper drive — the curve we DRAW is the exact curve the audio passes through.
   // 'bias' shifts the input before shaping (adds even harmonics); its DC is subtracted so the
@@ -754,7 +902,9 @@ function makeSaturator(){
   const post=ctx.createGain();                  // output trim / makeup
   const wet=ctx.createGain(), dry=ctx.createGain();
   input.connect(shaper); shaper.connect(post); post.connect(wet); wet.connect(output);
-  input.connect(dry); dry.connect(output);
+  const dryDelay=ctx.createDelay(0.05);                 // delays dry to match the shaper's 4x-oversampling latency (kills the wet/dry comb on Mix)
+  input.connect(dry); dry.connect(dryDelay); dryDelay.connect(output);
+  wsOversampleLatency().then(t=>{ dryDelay.delayTime.value=t; });
   const inTap=ctx.createAnalyser(); inTap.fftSize=1024; input.connect(inTap);                 // input peak -> exercised range
   const harm=ctx.createAnalyser(); harm.fftSize=4096; harm.smoothingTimeConstant=.6; post.connect(harm);  // harmonic content (off internal node)
   const inBuf=new Float32Array(inTap.fftSize), harmBuf=new Float32Array(harm.frequencyBinCount);
@@ -818,32 +968,50 @@ function makeMod(){
   // both sub-graphs are built once and the inactive one is muted with a selector gain.
   const input=ctx.createGain(), output=ctx.createGain();
   const dry=ctx.createGain(); input.connect(dry); dry.connect(output);
-  // ---- flanger ----
-  const fDelay=ctx.createDelay(0.05); fDelay.delayTime.value=0.0035;
-  const fFb=ctx.createGain(); fFb.gain.value=0;
-  const fWet=ctx.createGain(), fSel=ctx.createGain(); fSel.gain.value=1;
-  input.connect(fDelay); fDelay.connect(fFb); fFb.connect(fDelay);
-  fDelay.connect(fWet); fWet.connect(fSel); fSel.connect(output);
-  const fLfo=ctx.createOscillator(); fLfo.type='sine';
-  const fLfoGain=ctx.createGain(); fLfo.connect(fLfoGain); fLfoGain.connect(fDelay.delayTime); fLfo.start();
-  // ---- phaser ----
-  const STAGES=6, PBASE=900;
-  const aps=[]; let prev=input;
-  for(let i=0;i<STAGES;i++){ const ap=ctx.createBiquadFilter(); ap.type='allpass'; ap.Q.value=0.7; ap.frequency.value=PBASE; prev.connect(ap); prev=ap; aps.push(ap); }
-  const pLast=prev, pWet=ctx.createGain(), pSel=ctx.createGain(); pSel.gain.value=0;
-  pLast.connect(pWet); pWet.connect(pSel); pSel.connect(output);
-  const pFb=ctx.createGain(); pFb.gain.value=0; pLast.connect(pFb); pFb.connect(aps[0]);
-  const pLfo=ctx.createOscillator(); pLfo.type='sine';
-  const pLfoGain=ctx.createGain(); pLfo.connect(pLfoGain); aps.forEach(ap=>pLfoGain.connect(ap.frequency)); pLfo.start();
+  const split=ctx.createChannelSplitter(2); input.connect(split);
+  const STAGES=6, FMOD=0.003, PMOD=750;   // swing: 3 ms delay / 750 Hz allpass-centre
 
-  let mode='flanger', rate=0.4, depth=60, fb=30, mix=50;
-  const FMOD=0.003, PMOD=750;   // max swing: 3 ms delay / 750 Hz allpass-centre
-  const applyDepth=()=>{ fLfoGain.gain.value=depth/100*FMOD; pLfoGain.gain.value=depth/100*PMOD; };
+  // ---- flanger / chorus: per-channel swept delay ----
+  const dL=ctx.createDelay(0.05), dR=ctx.createDelay(0.05);
+  split.connect(dL,0); split.connect(dR,1);
+  const fbL=ctx.createGain(), fbR=ctx.createGain(); fbL.gain.value=0; fbR.gain.value=0;
+  dL.connect(fbL); fbL.connect(dL); dR.connect(fbR); fbR.connect(dR);
+  const fMerge=ctx.createChannelMerger(2); dL.connect(fMerge,0,0); dR.connect(fMerge,0,1);
+  const fWet=ctx.createGain(), fSel=ctx.createGain(); fSel.gain.value=1;
+  fMerge.connect(fWet); fWet.connect(fSel); fSel.connect(output);
+  const fLfo=ctx.createOscillator(); fLfo.type='sine';
+  const fGainL=ctx.createGain(), fGainR=ctx.createGain();
+  fLfo.connect(fGainL); fLfo.connect(fGainR); fGainL.connect(dL.delayTime); fGainR.connect(dR.delayTime); fLfo.start();
+
+  // ---- phaser: per-channel allpass cascade ----
+  const pInL=ctx.createGain(), pInR=ctx.createGain();
+  split.connect(pInL,0); split.connect(pInR,1);
+  const apsL=[], apsR=[]; let pl=pInL, pr=pInR;
+  for(let i=0;i<STAGES;i++){
+    const aL=ctx.createBiquadFilter(); aL.type='allpass'; aL.Q.value=0.7; aL.frequency.value=900; pl.connect(aL); pl=aL; apsL.push(aL);
+    const aR=ctx.createBiquadFilter(); aR.type='allpass'; aR.Q.value=0.7; aR.frequency.value=900; pr.connect(aR); pr=aR; apsR.push(aR);
+  }
+  const pMerge=ctx.createChannelMerger(2); pl.connect(pMerge,0,0); pr.connect(pMerge,0,1);
+  const pWet=ctx.createGain(), pSel=ctx.createGain(); pSel.gain.value=0;
+  pMerge.connect(pWet); pWet.connect(pSel); pSel.connect(output);
+  const pFbL=ctx.createGain(), pFbR=ctx.createGain(); pFbL.gain.value=0; pFbR.gain.value=0;
+  pl.connect(pFbL); pFbL.connect(apsL[0]); pr.connect(pFbR); pFbR.connect(apsR[0]);
+  const pLfo=ctx.createOscillator(); pLfo.type='sine';
+  const pGainL=ctx.createGain(), pGainR=ctx.createGain();
+  pLfo.connect(pGainL); pLfo.connect(pGainR); apsL.forEach(a=>pGainL.connect(a.frequency)); apsR.forEach(a=>pGainR.connect(a.frequency)); pLfo.start();
+
+  let mode='flanger', rate=0.4, depth=60, fb=30, mix=50, spread=0, manual=40;
+  const fBaseSec=()=> (mode==='chorus'? 10+manual/100*20 : 3.5+manual/100*6)/1000;   // base delay (kept > swing so it never underflows 0)
+  const pBaseHz =()=> 600+manual/100*1800;                                           // allpass centre
+  const applyDepth=()=>{ const fm=depth/100*FMOD, pm=depth/100*PMOD, sf=1-2*(spread/100);   // R factor: +1 mono -> -1 anti-phase
+    fGainL.gain.value=fm; fGainR.gain.value=fm*sf; pGainL.gain.value=pm; pGainR.gain.value=pm*sf; };
   const applyRate =()=>{ fLfo.frequency.value=rate; pLfo.frequency.value=rate; };
-  const applyFb   =()=>{ const g=fb/100*0.9; fFb.gain.value=g; pFb.gain.value=g; };
+  const applyFb   =()=>{ const g=fb/100*0.9; fbL.gain.value=g; fbR.gain.value=g; pFbL.gain.value=g; pFbR.gain.value=g; };
   const applyMix  =()=>{ fWet.gain.value=mix/100; pWet.gain.value=mix/100; dry.gain.value=1-mix/100; };
-  applyDepth(); applyRate(); applyFb(); applyMix();
-  const setMode=m=>{ mode=m; const fl=m==='flanger'; fSel.gain.value=fl?1:0; pSel.gain.value=fl?0:1; };
+  const applyManual=()=>{ if(mode==='phaser'){ const f0=pBaseHz(); apsL.forEach(a=>a.frequency.value=f0); apsR.forEach(a=>a.frequency.value=f0); }
+    else { const b=fBaseSec(); dL.delayTime.value=b; dR.delayTime.value=b; } };
+  const setMode=m=>{ mode=m; const fl=(m!=='phaser'); fSel.gain.value=fl?1:0; pSel.gain.value=fl?0:1; applyManual(); };
+  applyDepth(); applyRate(); applyFb(); applyMix(); applyManual();
 
   // viz phase integrator: mirrors the oscillators (the modulated AudioParam value can't be read back)
   let phase=0, lastT=0, cv=null;
@@ -851,6 +1019,8 @@ function makeMod(){
     controls:[
       ctrl('Rate',0.05,6,.01,rate, v=>v.toFixed(2)+' Hz', v=>{rate=v; applyRate();}),
       ctrl('Depth',0,100,1,depth, f.pct, v=>{depth=v; applyDepth();}),
+      ctrl('Manual',0,100,1,manual, f.pct, v=>{manual=v; applyManual();}),
+      ctrl('Spread',0,100,1,spread, f.pct, v=>{spread=v; applyDepth();}),
       ctrl('Feedback',0,95,1,fb, f.pct, v=>{fb=v; applyFb();}),
       ctrl('Mix',0,100,1,mix, f.pct, v=>{mix=v; applyMix();}),
     ],
@@ -858,7 +1028,7 @@ function makeMod(){
       const bar=document.createElement('div'); bar.className='eqbar';
       const lbl=document.createElement('span'); lbl.className='lbl'; lbl.textContent='Mode'; bar.appendChild(lbl);
       const btns={};
-      [['flanger','Flanger'],['phaser','Phaser']].forEach(([m,label])=>{ const b=document.createElement('button'); b.className='bandbtn'+(mode===m?' on':''); b.textContent=label;
+      [['flanger','Flanger'],['chorus','Chorus'],['phaser','Phaser']].forEach(([m,label])=>{ const b=document.createElement('button'); b.className='bandbtn'+(mode===m?' on':''); b.textContent=label;
         b.onclick=()=>{ setMode(m); Object.values(btns).forEach(x=>x.classList.remove('on')); b.classList.add('on'); if(!playing)drawAll(); }; btns[m]=b; bar.appendChild(b); });
       const sp=document.createElement('span'); sp.style.flex='1'; bar.appendChild(sp);
       const tip=document.createElement('span'); tip.className='lbl'; tip.style.textTransform='none'; tip.style.letterSpacing='0'; tip.textContent='notches sweep with the LFO'; bar.appendChild(tip);
@@ -871,7 +1041,7 @@ function makeMod(){
       const now=ctx.currentTime, dt=clamp(now-lastT,0,0.1); lastT=now;
       if(playing) phase+=2*Math.PI*rate*dt;
       if(cv) drawMod(cv, mode, {lfo:Math.sin(phase), depth:depth/100, fb:fb/100*0.9, mix:mix/100,
-        fBase:0.0035, fMod:FMOD, pBase:PBASE, pMod:PMOD, stages:STAGES});
+        fBase:fBaseSec(), fMod:FMOD, pBase:pBaseHz(), pMod:PMOD, stages:STAGES});
     }
   };
   return fx;
@@ -1095,11 +1265,11 @@ function drawGEQ(cv,nodes){
 // ============================================================ de-esser sibilance notch (frequency response; notch depth = live ducking)
 function drawDeess(cv,viz,freq,gr,maxCut){
   const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
-  const fs=ctx.sampleRate, fmin=20, fmax=fmax2(fs), DEPTH=maxCut;
-  const xOf=fr=>log10(fr/fmin)/log10(fmax/fmin)*w, yOf=db=>4+(-db/DEPTH)*(h-8);
+  const fs=ctx.sampleRate, fmin=20, fmax=fmax2(fs), SCALE=30;   // fixed y-axis depth so the grid stays put when Range moves
+  const xOf=fr=>log10(fr/fmin)/log10(fmax/fmin)*w, yOf=db=>4+(-db/SCALE)*(h-8);
   // grid: dB cut lines (0 at top, downward) + frequency marks
   g.strokeStyle='#1c232d'; g.fillStyle='#5b6675'; g.font='9px system-ui'; g.lineWidth=1;
-  for(let d=-6;d>=-DEPTH;d-=6){ const y=yOf(d); g.beginPath();g.moveTo(0,y);g.lineTo(w,y);g.stroke(); g.fillText(d+' dB',3,y-1); }
+  for(let d=-6;d>=-SCALE;d-=6){ const y=yOf(d); g.beginPath();g.moveTo(0,y);g.lineTo(w,y);g.stroke(); g.fillText(d+' dB',3,y-1); }
   [100,1000,10000].forEach(fr=>{ if(fr>fmax)return; const x=xOf(fr); g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); g.fillText(fr>=1000?(fr/1000)+'k':fr,x+2,h-2); });
   // draw the *actual* peaking notch (the same filter shape the audio applies) at a given cut depth
   const N=256, freqs=new Float32Array(N), mag=new Float32Array(N), ph=new Float32Array(N);
@@ -1112,13 +1282,13 @@ function drawDeess(cv,viz,freq,gr,maxCut){
     if(stroke){ g.strokeStyle=stroke; g.lineWidth=lw; g.setLineDash(dash||[]); g.beginPath();
       for(let i=0;i<N;i++){ const x=xOf(freqs[i]), y=yOf(20*log10(mag[i]+1e-9)); i?g.lineTo(x,y):g.moveTo(x,y); } g.stroke(); g.setLineDash([]); }
   };
-  // static reference: the deepest possible notch (faint, neutral)
-  band(DEPTH,'rgba(130,150,170,0.09)','rgba(130,150,170,0.5)',1,[4,3]);
+  // static reference: the deepest notch the current Range allows (faint, neutral)
+  band(maxCut,'rgba(130,150,170,0.09)','rgba(130,150,170,0.5)',1,[4,3]);
   // centre-frequency marker
   const cx=xOf(clamp(freq,fmin,fmax));
   g.strokeStyle='rgba(255,202,40,.28)'; g.setLineDash([3,4]); g.beginPath(); g.moveTo(cx,0); g.lineTo(cx,h); g.stroke(); g.setLineDash([]);
   // live notch: current sibilance ducking (yellow)
-  band(clamp(gr,0,DEPTH),'rgba(255,202,40,0.22)','#ffca28',1.8);
+  band(clamp(gr,0,maxCut),'rgba(255,202,40,0.22)','#ffca28',1.8);
   g.fillStyle='#ffca28'; g.fillText(freq>=1000?(freq/1000).toFixed(1)+' kHz':Math.round(freq)+' Hz', clamp(cx+4,2,w-52), 10);
   viz.gain.value=0;
 }
@@ -1218,24 +1388,83 @@ function drawGate(cv,st,inDb){
 }
 
 // ============================================================ reverb decay envelope (build-up = diffusion, then decay)
-function drawReverb(cv,pre,T,dec,build){
+// delay: decaying echo taps on a time axis — dry at t=0, wet repeats at n·Time fading by Feedback
+function drawDelay(cv, timeSec, fb, mix, toneHz){
+  const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
+  const pad=22, base=h-15, topY=12;
+  let nTaps=1; if(fb>0.01) nTaps=Math.min(16, Math.ceil(Math.log(0.01)/Math.log(Math.min(fb,0.98))));
+  const span=Math.max(timeSec*nTaps*1.08, timeSec*1.5, 0.15);
+  const xOf=t=> pad + t/span*(w-pad-8), ampY=a=> base - clamp(a,0,1)*(base-topY);
+  // time grid (nice step)
+  const raw=span/6, mag=Math.pow(10,Math.floor(Math.log10(raw))), r=raw/mag, step=mag*(r>=5?5:r>=2?2:1);
+  g.font='9px system-ui'; g.lineWidth=1;
+  g.strokeStyle='#26303c'; g.beginPath(); g.moveTo(pad,base); g.lineTo(w,base); g.stroke();
+  for(let t=0;t<=span+1e-6;t+=step){ const x=xOf(t); g.strokeStyle='#1c232d'; g.beginPath(); g.moveTo(x,topY-6); g.lineTo(x,base); g.stroke();
+    g.fillStyle='#5b6675'; g.fillText(t<1? Math.round(t*1000)+'ms' : t.toFixed(2)+'s', x+2, base+12); }
+  // dry tap at t=0 — orange so it reads clearly and stays distinct from the cyan repeats
+  const dry=1-mix;
+  if(dry>0.002){ g.strokeStyle='#ffb74d'; g.lineWidth=3; g.beginPath(); g.moveTo(xOf(0),base); g.lineTo(xOf(0),ampY(dry)); g.stroke();
+    g.fillStyle='#ffb74d'; g.beginPath(); g.arc(xOf(0),ampY(dry),3,0,7); g.fill(); }
+  // wet repeats (later taps dimmer to hint at the tone damping)
+  for(let n=1;n<=nTaps;n++){ const a=mix*Math.pow(fb,n-1); if(a<0.004)break;
+    const x=xOf(timeSec*n), y=ampY(a), dim=clamp(1-(n-1)*0.06,0.3,1);
+    g.strokeStyle='rgba(79,195,247,'+dim+')'; g.lineWidth=3; g.beginPath(); g.moveTo(x,base); g.lineTo(x,y); g.stroke();
+    g.fillStyle='rgba(79,195,247,'+dim+')'; g.beginPath(); g.arc(x,y,3,0,7); g.fill(); }
+  g.fillStyle='#8a96a6'; g.font='9px system-ui';
+  g.fillText((timeSec*1000<1000? Math.round(timeSec*1000)+' ms':timeSec.toFixed(2)+' s')+' · fb '+Math.round(fb*100)+'% · hi-cut '+(toneHz>=1000?(toneHz/1000).toFixed(1)+'k':Math.round(toneHz))+' Hz', 6, 10);
+}
+function drawReverb(cv,pre,T,dec,build,diff){
   const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
   const total=Math.max(.05, pre+T), xOf=t=>t/total*w;
   const env=t=> (build>0? Math.min(1,t/build):1) * Math.pow(Math.max(0,1-t/T),dec); // build-up × decay
+  // diffusion texture: low diffusion -> jagged tail (discrete echoes), high -> smooth. deterministic so it doesn't shimmer.
+  const wig=(diff!=null?1-diff/100:0), jit=i=>{ const s=Math.sin(i*12.9898+i*i*0.017)*43758.5453; return 1 + wig*0.16*((s-Math.floor(s))*2-1); };
+  const yEnv=(t,i)=> h - Math.min(1, env(t)*jit(i))*(h-5);
   g.strokeStyle='#1c232d'; g.fillStyle='#5b6675'; g.font='9px system-ui'; g.lineWidth=1;
   const step=Math.max(.1, Math.round(total/5*10)/10);
   for(let t=0;t<=total+1e-6;t+=step){ const x=xOf(t); g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); g.fillText(t.toFixed(1)+'s',x+2,h-2); }
   if(pre>0){ g.fillStyle='rgba(179,136,255,0.10)'; g.fillRect(0,0,xOf(pre),h); }              // pre-delay region
-  if(build>0){ g.fillStyle='rgba(102,187,106,0.12)'; g.fillRect(xOf(pre),0,xOf(pre+build)-xOf(pre),h); } // diffusion build region
+  if(build>0){ g.fillStyle='rgba(102,187,106,0.12)'; g.fillRect(xOf(pre),0,xOf(pre+build)-xOf(pre),h); } // build-up region
   const M=240;
   g.fillStyle='rgba(179,136,255,0.25)'; g.beginPath(); g.moveTo(xOf(pre),h);
-  for(let i=0;i<=M;i++){ const t=i/M*T; g.lineTo(xOf(pre+t), h-env(t)*(h-5)); }
+  for(let i=0;i<=M;i++){ const t=i/M*T; g.lineTo(xOf(pre+t), yEnv(t,i)); }
   g.lineTo(xOf(pre+T),h); g.closePath(); g.fill();
   g.strokeStyle='#b388ff'; g.lineWidth=1.7; g.beginPath();
-  for(let i=0;i<=M;i++){ const t=i/M*T, x=xOf(pre+t), y=h-env(t)*(h-5); i?g.lineTo(x,y):g.moveTo(x,y); }
+  for(let i=0;i<=M;i++){ const t=i/M*T, x=xOf(pre+t), y=yEnv(t,i); i?g.lineTo(x,y):g.moveTo(x,y); }
   g.stroke();
   g.fillStyle='#8a96a6';
   g.fillText(T.toFixed(2)+' s decay'+(pre>0?'  ·  '+Math.round(pre*1000)+' ms pre':'')+(build>0?'  ·  '+Math.round(build*1000)+' ms build':''), 6, 12);
+}
+// reverb wet-tone response: low cut (HPF) × high cut (LPF) × an approx HF-damp high rolloff
+function drawReverbFreq(cv,loCut,hiCut,damp){
+  const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
+  const fs=ctx.sampleRate, fmin=20, fmax=fmax2(fs), xOf=fr=>log10(fr/fmin)/log10(fmax/fmin)*w;
+  const top=3, bot=-36, yOf=db=>clamp((top-db)/(top-bot)*h,0,h);
+  g.strokeStyle='#1c232d'; g.fillStyle='#5b6675'; g.font='9px system-ui'; g.lineWidth=1;
+  [0,-12,-24].forEach(db=>{ const y=yOf(db); g.beginPath();g.moveTo(0,y);g.lineTo(w,y);g.stroke(); g.fillText(db+' dB',3,y-1); });
+  [100,1000,10000].forEach(fr=>{ if(fr>fmax)return; const x=xOf(fr); g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); g.fillText(fr>=1000?(fr/1000)+'k':fr,x+2,h-2); });
+  const N=256, freqs=new Float32Array(N), m1=new Float32Array(N), m2=new Float32Array(N), ph=new Float32Array(N);
+  for(let i=0;i<N;i++) freqs[i]=fmin*Math.pow(fmax/fmin,i/(N-1));
+  loCut.getFrequencyResponse(freqs,m1,ph); hiCut.getFrequencyResponse(freqs,m2,ph);
+  const loOn=loCut.frequency.value>20, hiOn=hiCut.frequency.value<20000;   // a cut parked at its extreme is "off" → draw it flat (no edge roll-off)
+  const dAmt=damp/100, dampMag=fr=>1 - dAmt*clamp(Math.log2(fr/1000)/Math.log2(12000/1000),0,1);  // tail darkening (approx)
+  g.beginPath();
+  for(let i=0;i<N;i++){ const mag=(loOn?m1[i]:1)*(hiOn?m2[i]:1)*dampMag(freqs[i]), x=xOf(freqs[i]), y=yOf(20*log10(mag+1e-9)); i?g.lineTo(x,y):g.moveTo(x,y); }
+  g.strokeStyle='#b388ff'; g.lineWidth=1.7; g.stroke();
+  g.lineTo(xOf(freqs[N-1]),h); g.lineTo(xOf(freqs[0]),h); g.closePath();
+  g.fillStyle='rgba(179,136,255,0.16)'; g.fill();
+  g.fillStyle='#8a96a6'; g.fillText('wet tone'+(dAmt>0?' · +HF damp':''), 6, 12);
+}
+// reverb stereo width: a centre-out gauge (mono = collapsed, 100% = half, 200% = full)
+function drawReverbWidth(cv,wPct){
+  const g=cv.getContext('2d'), w=cv.width, h=cv.height, cx=w/2, cy=h/2; g.clearRect(0,0,w,h);
+  g.strokeStyle='#1c232d'; g.lineWidth=1; g.beginPath(); g.moveTo(0,cy); g.lineTo(w,cy); g.stroke();
+  g.strokeStyle='#2a3340'; g.beginPath(); g.moveTo(cx,3); g.lineTo(cx,h-3); g.stroke();   // centre = mono
+  const half=clamp(wPct/200,0,1)*(w/2-6);
+  g.fillStyle='rgba(179,136,255,0.30)'; g.fillRect(cx-half, cy-5, half*2, 10);
+  g.strokeStyle='#b388ff'; g.lineWidth=2; g.beginPath(); g.moveTo(cx-half,cy); g.lineTo(cx+half,cy); g.stroke();
+  g.fillStyle='#b388ff'; g.beginPath(); g.arc(cx-half,cy,3,0,7); g.arc(cx+half,cy,3,0,7); g.fill();
+  g.fillStyle='#8a96a6'; g.font='9px system-ui'; g.fillText('width '+Math.round(wPct)+'%', 4, 11);
 }
 
 // ============================================================ stereo goniometer (rotated Lissajous: mono = vertical line)
@@ -1310,7 +1539,7 @@ function drawMod(cv,mode,p){
   g.strokeStyle='#1c232d'; g.fillStyle='#5b6675'; g.font='9px system-ui'; g.lineWidth=1;
   [0,-6,-12,-18,-24].forEach(db=>{ const y=yOf(db); g.beginPath();g.moveTo(0,y);g.lineTo(w,y);g.stroke(); g.fillText(db+' dB',3,y-1); });
   [100,1000,10000].forEach(fr=>{ if(fr>fmax)return; const x=xOf(fr); g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); g.fillText(fr>=1000?(fr/1000)+'k':fr,x+2,h-2); });
-  const wet=p.mix, dryg=1-p.mix, flanger=mode==='flanger';
+  const wet=p.mix, dryg=1-p.mix, flanger=mode!=='phaser';   // flanger + chorus both draw as a comb
   const magdb=fr=>{ let Hr,Hi;
     if(flanger){ const D=p.fBase+p.lfo*p.depth*p.fMod, wt=2*Math.PI*fr*D, c=Math.cos(wt), s=Math.sin(wt);
       const dr=1-p.fb*c, di=p.fb*s, dd=dr*dr+di*di;                  // wet = e^{-jωD}/(1 - fb·e^{-jωD})
@@ -1331,7 +1560,7 @@ function drawMod(cv,mode,p){
 }
 
 // ============================================================ RTA: live log-frequency spectrum + decaying peak-hold + cursor
-function drawRTA(cv,an,buf,peaks,holdOn,cursorX,live){
+function drawRTA(cv,an,buf,peaks,peakHold,holdOn,cursorX,live,dt,tilt){
   const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
   const fs=ctx.sampleRate, fmin=20, fmax=fmax2(fs), floor=an.minDecibels, ceil=an.maxDecibels;
   const xOf=fr=>log10(fr/fmin)/log10(fmax/fmin)*w, yOf=db=>clamp(h-(db-floor)/(ceil-floor)*h,0,h);
@@ -1340,24 +1569,29 @@ function drawRTA(cv,an,buf,peaks,holdOn,cursorX,live){
   for(let db=Math.ceil(ceil/12)*12; db>=floor; db-=12){ const y=yOf(db); g.beginPath();g.moveTo(0,y);g.lineTo(w,y);g.stroke(); g.fillText(db+' dB',3,y-1); }
   [50,100,200,500,1000,2000,5000,10000].forEach(fr=>{ if(fr>fmax)return; const x=xOf(fr); g.beginPath();g.moveTo(x,0);g.lineTo(x,h-11);g.stroke(); g.fillText(fr>=1000?(fr/1000)+'k':fr,x+2,h-2); });
   if(!ctx||!live){ g.fillStyle='#5b6675'; g.font='11px system-ui'; g.fillText('— play to analyze —', w/2-46, h/2); return; }
-  an.getFloatFrequencyData(buf); const bins=an.frequencyBinCount, DECAY=0.4;
+  an.getFloatFrequencyData(buf); const bins=an.frequencyBinCount;
+  const REF=1000, tdb=(db,fr)=> db + (tilt||0)*Math.log2(fr/REF);   // display slope: +tilt dB per octave above 1 kHz
   const trace=fn=>{ let started=false; for(let i=1;i<bins;i++){ const fr=i*fs/an.fftSize; if(fr<fmin||fr>fmax)continue;
     const y=fn(i); if(y==null)continue; const x=xOf(fr); started?g.lineTo(x,y):(g.moveTo(x,y),started=true); } return started; };
   // filled spectrum — anchor the polygon to the baseline (first/last bin x) so its bottom edge
   // stays on h; tracing's own moveTo starts a fresh subpath, which would lift the closing edge.
   g.fillStyle='rgba(79,195,247,0.12)'; g.beginPath(); let fx0=null,fx1=0;
-  for(let i=1;i<bins;i++){ const fr=i*fs/an.fftSize; if(fr<fmin||fr>fmax)continue; const x=xOf(fr),y=yOf(buf[i]);
+  for(let i=1;i<bins;i++){ const fr=i*fs/an.fftSize; if(fr<fmin||fr>fmax)continue; const x=xOf(fr),y=yOf(tdb(buf[i],fr));
     fx0==null?(fx0=x, g.moveTo(x,h), g.lineTo(x,y)):g.lineTo(x,y); fx1=x; }
   if(fx0!=null){ g.lineTo(fx1,h); g.closePath(); g.fill(); }
   // spectrum line
-  g.strokeStyle='#4fc3f7'; g.lineWidth=1.4; g.beginPath(); trace(i=>yOf(buf[i])); g.stroke();
+  g.strokeStyle='#4fc3f7'; g.lineWidth=1.4; g.beginPath(); trace(i=>yOf(tdb(buf[i],i*fs/an.fftSize))); g.stroke();
   // peak-hold (decaying maxima)
-  if(holdOn){ for(let i=0;i<bins;i++){ const v=buf[i]; peaks[i]= v>peaks[i]? v : peaks[i]-DECAY; }
-    g.strokeStyle='rgba(255,202,40,.9)'; g.lineWidth=1; g.beginPath(); trace(i=> peaks[i]<floor? null : yOf(peaks[i])); g.stroke(); }
+  if(holdOn){ const HOLD=1.5, FALL=12;   // hold a peak 1.5 s, then let it fall 12 dB/s (frame-rate independent via dt)
+    for(let i=0;i<bins;i++){
+      if(buf[i]>=peaks[i]){ peaks[i]=buf[i]; peakHold[i]=HOLD; }            // new peak: latch and arm the hold timer
+      else if((peakHold[i]-=dt)<=0){ peakHold[i]=0; peaks[i]-=FALL*dt; }   // hold elapsed: decay
+    }
+    g.strokeStyle='rgba(255,202,40,.9)'; g.lineWidth=1; g.beginPath(); trace(i=> peaks[i]<floor? null : yOf(tdb(peaks[i],i*fs/an.fftSize))); g.stroke(); }
   // cursor: vertical line + dot + freq/level readout
   if(cursorX!=null){ const fr=fmin*Math.pow(fmax/fmin,clamp(cursorX/w,0,1)), bin=clamp(Math.round(fr*an.fftSize/fs),0,bins-1), db=buf[bin];
     const xx=Math.round(cursorX)+0.5; g.strokeStyle='rgba(255,255,255,.55)'; g.lineWidth=1; g.beginPath(); g.moveTo(xx,0); g.lineTo(xx,h); g.stroke();
-    g.fillStyle='#fff'; g.beginPath(); g.arc(xOf(fr),yOf(db),3,0,7); g.fill();
+    g.fillStyle='#fff'; g.beginPath(); g.arc(xOf(fr),yOf(tdb(db,fr)),3,0,7); g.fill();
     const t=(fr>=1000?(fr/1000).toFixed(2)+' kHz':Math.round(fr)+' Hz')+'  ·  '+(isFinite(db)?db.toFixed(1):'-∞')+' dB';
     g.font='bold 11px system-ui'; const tw=g.measureText(t).width, tx=clamp(cursorX+6,2,w-tw-6);
     g.fillStyle='rgba(0,0,0,.72)'; g.fillRect(tx-4,4,tw+8,15); g.fillStyle='#fff'; g.fillText(t,tx,15); }
