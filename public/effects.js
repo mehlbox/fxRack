@@ -618,14 +618,22 @@ function makeLimiter(){
   const input=ctx.createGain(), output=ctx.createGain();
   const lim=ctx.createDynamicsCompressor();
   lim.knee.value=0; lim.ratio.value=20; lim.attack.value=.002; lim.release.value=.12;
+  const autoComp=ctx.createGain();                  // cancels the node's built-in automatic makeup
   const inGain=ctx.createGain();                    // drive level into the fixed ceiling (loudness)
   const inTap=ctx.createAnalyser(); inTap.fftSize=1024;
-  input.connect(inGain); inGain.connect(inTap); inGain.connect(lim); lim.connect(output);   // meter the driven level
+  input.connect(inGain); inGain.connect(inTap); inGain.connect(lim); lim.connect(autoComp); autoComp.connect(output);   // meter the driven level
+  // cancel the node's automatic makeup so the output truly stops at the ceiling — a brickwall limiter has no makeup
+  // (the ceiling is the ceiling, like pro gear). makeup depends on threshold/ratio/knee; ratio & knee are fixed here,
+  // so re-measure only when threshold moves. matches drawLimiter, which already plots the curve with no makeup.
+  let calibT=null;
+  const calibrate=()=>measureCompMakeup(lim.threshold.value,lim.ratio.value,lim.knee.value)
+    .then(am=>autoComp.gain.setTargetAtTime(1/am, ctx.currentTime, .02)).catch(()=>{});
+  const scheduleCalib=()=>{ if(calibT)clearTimeout(calibT); calibT=setTimeout(calibrate,60); };
   let cv=null, bar=null, dbEl=null, inDb=-120, lastT=0;   // inDb = ballistic operating-point level
   const fx={type:'limiter', title:'Limiter', input, output, comp:lim,
     controls:[
       ctrl('Gain',0,24,.5,0, f.db, v=>inGain.gain.value=Math.pow(10,v/20)),   // input drive into the ceiling
-      ctrl('Threshold',-24,0,.1,-0.3, f.db, v=>lim.threshold.value=v),
+      ctrl('Threshold',-24,0,.1,-0.3, f.db, v=>{lim.threshold.value=v; scheduleCalib();}),
       ctrl('Release',10,500,1,120, f.ms, v=>lim.release.value=v/1000),
     ],
     buildBody(el){
