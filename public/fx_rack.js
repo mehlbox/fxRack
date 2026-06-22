@@ -196,19 +196,49 @@ function makeEQ(){
   return fx;
 }
 
+// The native DynamicsCompressor bakes in a fixed automatic makeup gain (not exposed by the API), so its
+// output is louder than a pure-attenuation compressor. Measure it: a steady tone safely below the knee gets
+// no compression, so the node's output/input ratio there is exactly that makeup. Returns the linear gain (>=1).
+function measureCompMakeup(thr,ratio,knee){
+  const sr=ctx.sampleRate, len=Math.max(1024,Math.ceil(sr*0.2)), off=new OfflineAudioContext(1,len,sr);
+  const amp=Math.pow(10,(thr-knee/2-18)/20);                 // 18 dB below the knee -> uncompressed -> only makeup remains
+  const osc=off.createOscillator(); osc.frequency.value=1000;
+  const g=off.createGain(); g.gain.value=amp;
+  const c=off.createDynamicsCompressor();
+  c.threshold.value=thr; c.ratio.value=ratio; c.knee.value=knee; c.attack.value=.001; c.release.value=.05;
+  osc.connect(g); g.connect(c); c.connect(off.destination); osc.start();
+  return off.startRendering().then(b=>{
+    const d=b.getChannelData(0); let s=0,n=0;
+    for(let i=d.length>>1;i<d.length;i++){ s+=d[i]*d[i]; n++; }
+    return clamp(Math.sqrt(s/n)/(amp/Math.SQRT2), 1, 16);    // out RMS / in RMS = automatic makeup
+  });
+}
+
 function makeComp(){
   const input=ctx.createGain(), output=ctx.createGain();
   const comp=ctx.createDynamicsCompressor(), makeup=ctx.createGain();
+  const autoComp=ctx.createGain();                                  // cancels the node's built-in automatic makeup
   const inTap=ctx.createAnalyser(); inTap.fftSize=1024;
-  input.connect(inTap); input.connect(comp); comp.connect(makeup); makeup.connect(output);
-  let cv=null, bar=null, dbEl=null, inDb=-120, lastT=0;   // inDb = ballistic operating-point level (attack/release smoothed)
+  input.connect(inTap); input.connect(comp); comp.connect(autoComp); autoComp.connect(makeup); makeup.connect(output);
+  let cv=null, tcv=null, bar=null, dbEl=null, inDb=-120, lastT=0;   // inDb = ballistic operating-point level (attack/release smoothed)
+  // hold: the native DynamicsCompressor has no hold param, so we emulate one without a worklet —
+  // while the level sits below threshold we pin release to the node's max (1 s) so its own gain
+  // reduction barely decays ("held"), then hand back the user's release once the hold window ends.
+  let relSec=.120, holdSec=0, holdUntil=0;
+  // cancel the node's automatic makeup so Makeup=0 is unity (pure attenuation, matching the graph & pro gear);
+  // re-measure when threshold/ratio/knee change (debounced — the makeup depends only on those three).
+  let calibT=null;
+  const calibrate=()=>measureCompMakeup(comp.threshold.value,comp.ratio.value,comp.knee.value)
+    .then(am=>autoComp.gain.setTargetAtTime(1/am, ctx.currentTime, .02)).catch(()=>{});
+  const scheduleCalib=()=>{ if(calibT)clearTimeout(calibT); calibT=setTimeout(calibrate,60); };
   const fx={type:'comp', title:'Compressor', input, output, comp,
     controls:[
-      ctrl('Threshold',-60,0,.5,-10, f.db, v=>comp.threshold.value=v),
-      ctrl('Ratio',1,20,.1,4, f.x, v=>comp.ratio.value=v),
-      ctrl('Knee',0,40,.5,6, v=>v.toFixed(0)+' dB', v=>comp.knee.value=v),
+      ctrl('Threshold',-60,0,.5,-10, f.db, v=>{comp.threshold.value=v; scheduleCalib();}),
+      ctrl('Ratio',1,20,.1,4, f.x, v=>{comp.ratio.value=v; scheduleCalib();}),
+      ctrl('Knee',0,40,.5,6, v=>v.toFixed(0)+' dB', v=>{comp.knee.value=v; scheduleCalib();}),
       ctrl('Attack',0,200,1,5, f.ms, v=>comp.attack.value=v/1000),
-      ctrl('Release',10,1000,1,120, f.ms, v=>comp.release.value=v/1000),
+      ctrl('Hold',0,300,1,0, f.ms, v=>holdSec=v/1000),                 // holds the reduction after the level drops below threshold
+      ctrl('Release',10,1000,1,120, f.ms, v=>{ relSec=v/1000; comp.release.value=relSec; }),
       ctrl('Makeup',0,24,.5,0, f.db, v=>makeup.gain.value=Math.pow(10,v/20)),
     ],
     buildBody(el){
@@ -223,18 +253,29 @@ function makeComp(){
       fx.controls.forEach(c=>grid.appendChild(buildControl(c)));
       right.appendChild(grid);
       row.append(left,right); el.appendChild(row);
+      const tl=document.createElement('div'); tl.className='sub'; tl.style.margin='14px 0 6px';
+      tl.textContent='Time domain · modeled step response · shaded = gain reduction (responds live to attack · hold · release)';
+      el.appendChild(tl);
+      tcv=document.createElement('canvas'); tcv.width=600; tcv.height=130; el.appendChild(tcv);
     },
     frame(){
       inTap.getFloatTimeDomainData(compBuf); let p=0; for(let i=0;i<compBuf.length;i++){const a=Math.abs(compBuf[i]); if(a>p)p=a;}
       const target = playing ? 20*log10(p+1e-9) : -120;
-      // Move the operating point with the compressor's own ballistics instead of the raw
-      // amplitude: a one-pole follower using the attack time when the level rises and the
-      // release time when it falls — so a high release makes the dot glide back slowly.
       const now=ctx.currentTime, dt=clamp(now-lastT,0,0.1); lastT=now;
+      // hold: re-arm the window every frame the level is above threshold; while it stays armed pin
+      // release to the node max so the native reduction is held, then restore the user's release.
+      if(playing && target>comp.threshold.value) holdUntil = now + holdSec;
+      const wantRel = now<holdUntil ? 1 : relSec;
+      if(comp.release.value!==wantRel) comp.release.value=wantRel;
+      // Move the operating point with the compressor's own ballistics instead of the raw amplitude:
+      // a one-pole follower using attack when the level rises and the *current* release when it
+      // falls — so a high release (or an active hold) makes the dot glide back slowly.
       const tau = target>inDb ? comp.attack.value : comp.release.value;
       inDb += (target-inDb) * (tau>0 ? 1-Math.exp(-dt/tau) : 1);
-      if(bar){ const gr=-comp.reduction; bar.style.width=clamp(gr/24*100,0,100)+'%'; dbEl.textContent=gr<0.1?'0 dB':'-'+gr.toFixed(1)+' dB'; }
+      const gr=-comp.reduction;
+      if(bar){ bar.style.width=clamp(gr/24*100,0,100)+'%'; dbEl.textContent=gr<0.1?'0 dB':'-'+gr.toFixed(1)+' dB'; }
       if(cv) drawComp(cv,comp,makeup,inDb);
+      if(tcv) drawCompTime(tcv,comp,makeup,relSec,holdSec);
     }
   };
   return fx;
@@ -1422,6 +1463,87 @@ function drawComp(cv,comp,makeup,inDb){
     g.strokeStyle='rgba(79,195,247,.35)'; g.beginPath(); g.moveTo(xOf(Lin),h); g.lineTo(xOf(Lin),yOf(out)); g.lineTo(0,yOf(out)); g.stroke();
     g.fillStyle='#4fc3f7'; g.beginPath(); g.arc(xOf(Lin),yOf(out),3.6,0,7); g.fill();
   }
+}
+
+// ============================================================ compressor time-domain step response (input/output level + gain reduction over time)
+// A synthetic burst (quiet → loud above threshold → quiet) pushed through the SAME gain-computer +
+// attack/hold/release ballistics the audio uses — so the graph always responds to the controls,
+// playing or not, and visibly shows the attack ramp, the hold plateau, and the release tail.
+function drawCompTime(cv,comp,makeup,relSec,holdSec){
+  const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
+  const xOf=i=>i/(w-1)*w;
+  const T=comp.threshold.value, R=comp.ratio.value, W=comp.knee.value, atk=comp.attack.value, mk=20*log10(makeup.gain.value+1e-9);
+  // test burst: quiet baseline, a loud sustain above threshold, then back to quiet.
+  const loudDb=-1, quietDb=-24;
+  const grQuiet=Math.max(0, quietDb-compCurve(quietDb,T,R,W));   // resting reduction; the envelope starts settled here
+  // professional ballistics: a one-pole exponential drives the reduction toward the target at each instant.
+  // attack & release are time CONSTANTS — ~63% of the step in one time, ~99% after ~5× — exactly how analog
+  // and most digital comp gear (and the native DynamicsCompressor) behave. Hold pins release to its 1 s max.
+  const aShow=Math.max(atk*5,.006), rShow=holdSec+Math.max(relSec*5,.008), pad=Math.max(.004,(aShow+rShow)*.04);
+  const totalT=clamp(pad+aShow+rShow+pad, .03, 6), jumpT=pad, dropT=pad+aShow, relT=dropT+holdSec;
+  // simulate the gain-reduction envelope, one step per pixel
+  const N=w, dt=totalT/N, inA=new Float32Array(N), outA=new Float32Array(N);
+  let grC=grQuiet, holdUntil=-1;
+  for(let i=0;i<N;i++){
+    const t=i*dt, inDb=(t<jumpT||t>=dropT)?quietDb:loudDb;
+    const targetGR=Math.max(0, inDb-compCurve(inDb,T,R,W));
+    if(targetGR>=grC) holdUntil=t+holdSec;                    // re-arm while the reduction is rising/at target; start the countdown the moment it would fall
+    const tau = targetGR>grC ? atk : (t<holdUntil ? 1 : relSec);   // attack rising, release falling; hold pins release to 1 s
+    grC += (targetGR-grC) * (tau>0 ? 1-Math.exp(-dt/tau) : 1);
+    inA[i]=inDb; outA[i]=inDb-grC+mk;
+  }
+  // auto-fit the dB axis to the content so the output line stays on-screen under heavy gain reduction (or makeup boost)
+  let dMin=99, dMax=-99;
+  for(let i=0;i<N;i++){ const a=inA[i], b=outA[i]; if(a<dMin)dMin=a; if(b<dMin)dMin=b; if(a>dMax)dMax=a; if(b>dMax)dMax=b; }
+  const lo=Math.min(quietDb-6, dMin-4), hi=Math.max(6, Math.ceil((dMax+4)/6)*6), sp=hi-lo;
+  const yOf=db=>h-(clamp(db,lo,hi)-lo)/sp*h;
+  // grid + dB labels (12 dB steps spanning the fitted range)
+  g.strokeStyle='#1c232d'; g.fillStyle='#5b6675'; g.font='9px system-ui'; g.lineWidth=1;
+  for(let d=Math.floor(hi/12)*12; d>=lo; d-=12){ const y=yOf(d); g.beginPath();g.moveTo(0,y);g.lineTo(w,y);g.stroke(); g.fillText(d+' dB',3,y-2); }
+  // time axis: vertical ticks at a "nice" interval, labelled in ms
+  const niceStep=v=>{ const p=Math.pow(10,Math.floor(log10(v))), q=v/p; return (q<1.5?1:q<3.5?2:q<7.5?5:10)*p; };
+  const step=niceStep(totalT/5); let ti=0;
+  for(let t=step; t<totalT-step*.5; t+=step){ const x=t/totalT*w;
+    g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke();
+    g.fillText(Math.round(t*1000)+(ti++?'':' ms'), x+2, h-4); }
+  // phase boundaries: attack start + signal drop (hold start)
+  g.strokeStyle='rgba(120,132,148,.22)';
+  [jumpT,dropT].forEach(tt=>{ const x=tt/totalT*w; g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); });
+  // dedicated hold → release divider (only when there is a hold window)
+  if(holdSec>0){ const x=relT/totalT*w; g.strokeStyle='rgba(120,132,148,.55)'; g.setLineDash([3,3]);
+    g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); g.setLineDash([]); }
+  // threshold reference
+  g.strokeStyle='rgba(239,83,80,.45)'; g.setLineDash([4,4]); const ty=yOf(T); g.beginPath();g.moveTo(0,ty);g.lineTo(w,ty);g.stroke(); g.setLineDash([]);
+  g.fillStyle='rgba(239,83,80,.8)'; g.fillText('thr',w-22,ty-2);
+  // shaded gain-reduction band between input (upper) and output (lower)
+  g.fillStyle='rgba(255,183,77,.15)'; g.beginPath();
+  for(let i=0;i<N;i++){ i?g.lineTo(xOf(i),yOf(inA[i])):g.moveTo(xOf(i),yOf(inA[i])); }
+  for(let i=N-1;i>=0;i--) g.lineTo(xOf(i),yOf(outA[i]));
+  g.closePath(); g.fill();
+  // input level (faint)
+  g.strokeStyle='rgba(120,132,148,.85)'; g.lineWidth=1; g.beginPath();
+  for(let i=0;i<N;i++){ i?g.lineTo(xOf(i),yOf(inA[i])):g.moveTo(xOf(i),yOf(inA[i])); }
+  g.stroke();
+  // output level (bright)
+  g.strokeStyle='#ffb74d'; g.lineWidth=2; g.beginPath();
+  for(let i=0;i<N;i++){ i?g.lineTo(xOf(i),yOf(outA[i])):g.moveTo(xOf(i),yOf(outA[i])); }
+  g.stroke();
+  // attack-time / release-time markers: a vertical line where each set time elapses (one time constant in)
+  g.strokeStyle='rgba(79,195,247,.6)'; g.fillStyle='#4fc3f7'; g.lineWidth=1; g.setLineDash([2,3]);
+  const mark=(tEnd,sec,lbl)=>{ const x=tEnd/totalT*w;
+    g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke();
+    const idx=clamp(Math.round(tEnd/totalT*(N-1)),0,N-1); g.beginPath();g.arc(x,yOf(outA[idx]),2.6,0,7);g.fill();
+    const t=lbl+' '+Math.round(sec*1000)+'ms', tw=g.measureText(t).width; g.fillText(t, x+tw+4>w?x-tw-3:x+3, 21); };
+  mark(jumpT+atk, atk, 'atk');
+  mark(relT+relSec, relSec, 'rel');
+  g.setLineDash([]);
+  // phase captions (skip a label when its region is too narrow to fit the word)
+  g.fillStyle='#7a8494';
+  const cap=(t0,t1,txt)=>{ if((t1-t0)/totalT*w>26) g.fillText(txt, t0/totalT*w+3, 11); };
+  cap(jumpT,dropT,'attack');
+  if(holdSec>0){ cap(dropT,relT,'hold'); cap(relT,totalT,'release'); } else cap(dropT,totalT,'release');
+  // in/out legend
+  g.fillStyle='#5b6675'; g.fillText('input',5,h-4); g.fillStyle='#ffb74d'; g.fillText('output',38,h-4);
 }
 
 // ============================================================ limiter transfer curve (brickwall: 1:1 up to the ceiling, then flat)
