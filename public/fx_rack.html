@@ -18,8 +18,8 @@
     </label>
     <div class="wktip" role="tooltip">
       <b>Precision mode</b>
-      <p>Runs supported effects through custom <b>AudioWorklet</b> DSP for sample-accurate behaviour the native nodes can't reach — true attack / hold / release, look-ahead brickwall limiting, peak detection and tighter metering.</p>
-      <p><span class="hl">Higher CPU load</span> (each processor runs its own audio-thread code) and needs a browser with AudioWorklet support — if it can't load, the rack stays on the native engine. Off is the default fallback.</p>
+      <p>Runs effects through custom <b>AudioWorklet DSP</b> for sample-accurate behaviour the Web Audio API can't deliver natively. Requires a browser with AudioWorklet support and uses more CPU.</p>
+      <p>With Precision mode off, every effect runs on the native Web Audio API only, with some workarounds. The behaviour isn't entirely equivalent to professional audio equipment.</p>
     </div>
   </div>
 </header>
@@ -54,12 +54,6 @@
         </div>
         <div id="chain"></div>
       </div>
-
-      <!-- PALETTE -->
-      <div class="panel">
-        <p class="sub">Add effect</p>
-        <div id="palette" class="palette"></div>
-      </div>
     </div>
 
     <!-- MASTER -->
@@ -84,6 +78,17 @@
         Drag effects with the <b>↑ ↓</b> buttons, bypass with <b><svg class="i pw" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 3v7"/><path d="M7.4 6.6a7 7 0 1 0 9.2 0"/></svg></b>, remove with <b>✕</b>. The signal flows top→bottom into the master.
       </div>
     </div>
+  </div>
+</div>
+
+<!-- Add-effect modal — opened by the "+" insertion points in the signal chain -->
+<div id="addModal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <span>Add effect</span>
+      <button id="addClose" class="icon" title="Close (Esc)">✕</button>
+    </div>
+    <div id="palette" class="palette"></div>
   </div>
 </div>
 <!-- load order matters: each script shares the global scope and builds on the previous -->

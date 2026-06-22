@@ -15,14 +15,16 @@ const MAX_TOTAL=10;     // most effects allowed in the whole chain
 const MAX_PER_TYPE=3;   // most copies of any single effect type
 const typeCount=type=>effects.reduce((n,e)=>n+(e.type===type?1:0),0);
 const canAdd=type=>effects.length<MAX_TOTAL && typeCount(type)<MAX_PER_TYPE;
-function addEffect(type){
+let addAt=null;                      // insertion index armed by the "+" that opened the Add-effect modal
+function addEffect(type, index){
   ensureCtx();
   if(!canAdd(type)) return;          // enforce per-type (3) and total (10) caps
   const fx=FACTORY[type]();
   fx.id=nextId++; fx.bypass=false;
   fx.controls.forEach(c=>c.apply(c.value));   // initialise node values
   initEffectRouting(fx);
-  effects.push(fx);
+  const at=(index==null||index<0||index>effects.length)?effects.length:index;   // null/omitted → append (e.g. boot chain)
+  effects.splice(at,0,fx);
   renderChain(); rebuild();
 }
 function removeEffect(id){
@@ -72,17 +74,27 @@ async function setWorkletMode(on){
   return true;
 }
 
+// a clickable "+" connector that opens the Add-effect modal armed to insert at `index`
+function insertPoint(index){
+  const d=document.createElement('div'); d.className='insert';
+  d.innerHTML='<span class="ins-line"></span><button class="ins-btn" title="Add an effect here">+</button><span class="ins-line"></span>';
+  d.querySelector('.ins-btn').onclick=()=>openAddModal(index);
+  return d;
+}
 function renderChain(){
   updatePalette();                   // grey out palette buttons that are at their limit
   const root=$('chain'); root.innerHTML='';
   if(!effects.length){ const d=document.createElement('div'); d.className='empty';
-    d.textContent='Chain is empty — add effects below. Signal passes straight through to the master.'; root.appendChild(d); return; }
-  effects.forEach((e,i)=>{
-    if(i>0){ const a=document.createElement('div'); a.className='arrow'; a.textContent='▼'; root.appendChild(a); }
-    root.appendChild(buildCard(e,i));
-  });
+    d.innerHTML='Chain is empty — signal passes straight through to the master.<br>';
+    const add=document.createElement('button'); add.className='primary'; add.style.marginTop='12px'; add.textContent='+ Add effect'; add.onclick=()=>openAddModal(0);
+    d.appendChild(add); root.appendChild(d); return; }
+  effects.forEach((e,i)=>{ root.appendChild(insertPoint(i)); root.appendChild(buildCard(e,i)); });   // "+" before each card …
+  root.appendChild(insertPoint(effects.length));                                                     // … and one at the end
   if(ctx&&!playing) drawAll();
 }
+// ============================================================ Add-effect modal
+function openAddModal(index){ ensureCtx(); addAt=index; updatePalette(); $('addModal').hidden=false; const c=$('addClose'); if(c)c.focus(); }
+function closeAddModal(){ $('addModal').hidden=true; addAt=null; }
 
 function buildCard(e,i){
   const card=document.createElement('div'); card.className='card'+(e.bypass?' bypassed':'');
@@ -186,7 +198,7 @@ PALETTE_GROUPS.forEach(([cat,items])=>{
   const grp=document.createElement('div'); grp.className='palgroup';
   const h=document.createElement('div'); h.className='palcat'; h.textContent=cat; grp.appendChild(h);
   const rowEl=document.createElement('div'); rowEl.className='palrow';
-  items.forEach(([t,label])=>{ const b=document.createElement('button'); b.innerHTML='<b>+</b>'+label; b.onclick=()=>addEffect(t); rowEl.appendChild(b); paletteBtns[t]=b; });
+  items.forEach(([t,label])=>{ const b=document.createElement('button'); b.innerHTML='<b>+</b>'+label; b.onclick=()=>{ addEffect(t, addAt); closeAddModal(); }; rowEl.appendChild(b); paletteBtns[t]=b; });
   grp.appendChild(rowEl); $('palette').appendChild(grp);
 });
 // disable an effect's palette button once its per-type limit (3) or the total chain limit (10) is hit
@@ -202,6 +214,11 @@ $('clear').onclick=()=>{
   clearing.forEach(e=>setEffectBypass(e,true));
   setTimeout(()=>{ for(const e of clearing){ const i=effects.indexOf(e); if(i>=0)effects.splice(i,1); } renderChain(); rebuild(); },16);
 };
+
+// Add-effect modal: close via ✕, backdrop click, or Escape
+$('addClose').onclick=closeAddModal;
+$('addModal').addEventListener('click',e=>{ if(e.target===$('addModal')) closeAddModal(); });
+addEventListener('keydown',e=>{ if(e.key==='Escape' && !$('addModal').hidden){ e.preventDefault(); closeAddModal(); } });
 
 // file
 $('drop').onclick=()=>$('file').click();

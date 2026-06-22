@@ -568,10 +568,12 @@ function drawRTA(cv,an,buf,peaks,peakHold,holdOn,cursorX,live,dt,tilt){
   // peak-hold (decaying maxima)
   if(holdOn){ const HOLD=1.5, FALL=12;   // hold a peak 1.5 s, then let it fall 12 dB/s (frame-rate independent via dt)
     for(let i=0;i<bins;i++){
-      if(buf[i]>=peaks[i]){ peaks[i]=buf[i]; peakHold[i]=HOLD; }            // new peak: latch and arm the hold timer
-      else if((peakHold[i]-=dt)<=0){ peakHold[i]=0; peaks[i]-=FALL*dt; }   // hold elapsed: decay
+      if(buf[i]>=peaks[i]){ peaks[i]=buf[i]; peakHold[i]=HOLD; }                       // new peak: latch and arm the hold timer
+      else if((peakHold[i]-=dt)<=0){ peakHold[i]=0; peaks[i]=Math.max(floor, peaks[i]-FALL*dt); }   // hold elapsed: decay, resting at the floor (not below)
     }
-    g.strokeStyle='rgba(255,202,40,.9)'; g.lineWidth=1; g.beginPath(); trace(i=> peaks[i]<floor? null : yOf(tdb(peaks[i],i*fs/an.fftSize))); g.stroke(); }
+    // draw every bin (yOf clamps a peak at/under the floor to the bottom) so the line falls all the way
+    // down instead of going null mid-band — null points would bridge across, leaving the trace elevated
+    g.strokeStyle='rgba(255,202,40,.9)'; g.lineWidth=1; g.beginPath(); trace(i=> yOf(tdb(peaks[i],i*fs/an.fftSize))); g.stroke(); }
   // cursor: vertical line + dot + freq/level readout
   if(cursorX!=null){ const fr=fmin*Math.pow(fmax/fmin,clamp(cursorX/w,0,1)), bin=clamp(Math.round(fr*an.fftSize/fs),0,bins-1), db=buf[bin];
     const xx=Math.round(cursorX)+0.5; g.strokeStyle='rgba(255,255,255,.55)'; g.lineWidth=1; g.beginPath(); g.moveTo(xx,0); g.lineTo(xx,h); g.stroke();

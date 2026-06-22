@@ -66,6 +66,13 @@
   /* effect cards */
   #chain{display:flex; flex-direction:column; gap:0}
   .arrow{align-self:center; color:var(--line); font-size:18px; line-height:1; margin:-2px 0}
+  /* "+" insertion point between cards (and at top/bottom) — opens the Add-effect modal */
+  .insert{display:flex; align-items:center; gap:8px; padding:5px 2px; opacity:.45; transition:opacity .12s}
+  .insert:hover{opacity:1}
+  .ins-line{flex:1; height:1px; background:var(--line)}
+  .ins-btn{flex:none; width:24px; height:24px; padding:0; border-radius:50%; font-size:17px; line-height:1;
+    display:flex; align-items:center; justify-content:center; color:var(--muted); background:var(--panel2); border:1px solid var(--line)}
+  .insert:hover .ins-btn{border-color:var(--accent); color:var(--accent)}
   .card{background:var(--panel); border:1px solid var(--line); border-radius:12px; overflow:hidden}
   .card.bypassed{opacity:.55}
   .card.bypassed .body{filter:grayscale(.6)}
@@ -100,6 +107,15 @@
   /* keyboard-shortcuts card is irrelevant on touch devices (no physical keyboard) */
   @media (pointer: coarse){ #keys{display:none} }
   .empty{color:var(--muted); text-align:center; padding:26px; border:1.5px dashed var(--line); border-radius:12px}
+
+  /* Add-effect modal */
+  .modal{position:fixed; inset:0; z-index:100; display:flex; align-items:flex-start; justify-content:center;
+    padding:60px 20px 20px; background:rgba(0,0,0,.6); -webkit-backdrop-filter:blur(2px); backdrop-filter:blur(2px); overflow:auto}
+  .modal[hidden]{display:none}
+  .modal-card{background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:18px 20px;
+    width:min(560px,100%); box-shadow:0 24px 60px rgba(0,0,0,.6)}
+  .modal-head{display:flex; align-items:center; justify-content:space-between; margin-bottom:16px}
+  .modal-head span{font-size:15px; font-weight:650}
 
   /* EQ band columns + analyzer toolbar */
   .eqbar{display:flex; gap:8px; align-items:center; margin-bottom:6px}
