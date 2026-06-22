@@ -10,6 +10,18 @@
 <header>
   <h1>FX Rack</h1>
   <span class="tag">real-time audio effects chain · Web Audio API</span>
+  <div class="wkwrap">
+    <label class="wkmode">
+      <input id="wkmode" type="checkbox" />
+      <span class="sw"><span class="kn"></span></span>
+      <span id="wklab" class="wklab">Precision <b>off</b></span>
+    </label>
+    <div class="wktip" role="tooltip">
+      <b>Precision mode</b>
+      <p>Runs supported effects through custom <b>AudioWorklet</b> DSP for sample-accurate behaviour the native nodes can't reach — true attack / hold / release, look-ahead brickwall limiting, peak detection and tighter metering.</p>
+      <p><span class="hl">Higher CPU load</span> (each processor runs its own audio-thread code) and needs a browser with AudioWorklet support — if it can't load, the rack stays on the native engine. Off is the default fallback.</p>
+    </div>
+  </div>
 </header>
 
 <div class="wrap">

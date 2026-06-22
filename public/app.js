@@ -34,6 +34,44 @@ function moveEffect(id,dir){ const i=effects.findIndex(e=>e.id===id); const j=i+
   if(j<0||j>=effects.length)return; [effects[i],effects[j]]=[effects[j],effects[i]]; renderChain(); rebuild(); }
 function toggleBypass(id){ const e=effects.find(x=>x.id===id); if(e){setEffectBypass(e,!e.bypass); renderChain();} }
 
+// ============================================================ AudioWorklet Mode
+// Recreate the worklet-capable effects in the current mode, preserving each one's control values,
+// bypass state and chain position. Effects that don't have a worklet variant are left untouched.
+const WORKLET_TYPES=new Set(['comp','limiter','gate','expander','deess','lufs']);
+// switching engines can rename a control (Threshold↔Ceiling) or split/merge one (Response↔Attack+Release),
+// so values are restored by label with a small alias map rather than by position.
+const CTRL_ALIAS={ Ceiling:'Threshold', Threshold:'Ceiling', Attack:'Response', Release:'Response', Response:'Attack' };
+function restoreCtrlValue(label, oldMap){
+  if(label in oldMap) return oldMap[label];
+  const a=CTRL_ALIAS[label];
+  return (a && a in oldMap) ? oldMap[a] : undefined;   // undefined → keep the new control's default
+}
+function rebuildWorkletEffects(){
+  if(!ctx) return; let any=false;
+  effects.forEach((old,i)=>{
+    if(!WORKLET_TYPES.has(old.type)) return;
+    const oldMap={}; old.controls.forEach(c=>{ oldMap[c.label]=c.value; });
+    const byp=old.bypass;
+    const nf=FACTORY[old.type]();                 // factories read workletMode/workletReady to choose their path
+    nf.id=old.id; nf.bypass=false;
+    nf.controls.forEach(c=>{ const v=restoreCtrlValue(c.label, oldMap); if(v!==undefined) c.value=v; });
+    nf.controls.forEach(c=>c.apply(c.value));     // push the restored values into the new nodes
+    initEffectRouting(nf);
+    if(byp) setEffectBypass(nf,true,true);
+    try{ old.chainInput.disconnect(); old.chainOutput.disconnect(); }catch(_){}   // orphan the replaced graph
+    effects[i]=nf; any=true;
+  });
+  if(any){ renderChain(); rebuild(); }
+}
+// returns false if 'on' was requested but the worklet couldn't load (unsupported / fetch failed)
+async function setWorkletMode(on){
+  ensureCtx();
+  if(on){ const ok=await ensureWorklet(); if(!ok) return false; }
+  workletMode=on;
+  rebuildWorkletEffects();
+  return true;
+}
+
 function renderChain(){
   updatePalette();                   // grey out palette buttons that are at their limit
   const root=$('chain'); root.innerHTML='';
@@ -182,6 +220,15 @@ $('seek').addEventListener('change',()=>{ if(!buffer){seeking=false;return;} sta
 
 // master
 $('mg').oninput=()=>{ const v=+$('mg').value; $('mgVal').textContent=f.db(v); if(ctx)setMasterGain(v); };
+
+// AudioWorklet Mode switch
+const wkLabel=()=>{ const el=$('wklab'); if(el) el.innerHTML='Precision <b>'+(workletMode?'on':'off')+'</b>'; };
+$('wkmode').addEventListener('change',async()=>{
+  const want=$('wkmode').checked; $('wkmode').disabled=true;
+  const ok=await setWorkletMode(want);
+  if(!ok && want){ $('wkmode').checked=false; }   // load failed / unsupported — revert the switch
+  $('wkmode').disabled=false; wkLabel();
+});
 
 // keys
 addEventListener('keydown',e=>{ if(e.target.tagName==='INPUT'&&e.target.type!=='range')return;

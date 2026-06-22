@@ -162,8 +162,10 @@ function measureCompMakeup(thr,ratio,knee){
 
 function makeComp(){
   const input=ctx.createGain(), output=ctx.createGain();
-  const comp=ctx.createDynamicsCompressor(), makeup=ctx.createGain();
-  const autoComp=ctx.createGain();                                  // cancels the node's built-in automatic makeup
+  const useWk = workletMode && workletReady;                        // AudioWorklet Mode: real attack/hold/release ballistics
+  const comp = useWk ? createDynNode('compressor') : ctx.createDynamicsCompressor();
+  const makeup=ctx.createGain();
+  const autoComp=ctx.createGain();                                  // cancels the NATIVE node's automatic makeup (the worklet has none, so this stays unity)
   const inTap=ctx.createAnalyser(); inTap.fftSize=1024;
   input.connect(inTap); input.connect(comp); comp.connect(autoComp); autoComp.connect(makeup); makeup.connect(output);
   let cv=null, tcv=null, bar=null, dbEl=null, inDb=-120, lastT=0;   // inDb = ballistic operating-point level (attack/release smoothed)
@@ -176,15 +178,16 @@ function makeComp(){
   let calibT=null;
   const calibrate=()=>measureCompMakeup(comp.threshold.value,comp.ratio.value,comp.knee.value)
     .then(am=>autoComp.gain.setTargetAtTime(1/am, ctx.currentTime, .02)).catch(()=>{});
-  const scheduleCalib=()=>{ if(calibT)clearTimeout(calibT); calibT=setTimeout(calibrate,60); };
+  // the worklet compressor already applies pure attenuation (no automatic makeup), so calibration is a no-op there
+  const scheduleCalib = useWk ? ()=>{} : (()=>{ if(calibT)clearTimeout(calibT); calibT=setTimeout(calibrate,60); });
   const fx={type:'comp', title:'Compressor', input, output, comp,
     controls:[
       ctrl('Threshold',-60,0,.5,-10, f.db, v=>{thresholdDb=v; setParamSmooth(comp.threshold,v); scheduleCalib();}),
       ctrl('Ratio',1,20,.1,4, f.x, v=>{setParamSmooth(comp.ratio,v); scheduleCalib();}),
       ctrl('Knee',0,40,.5,6, v=>v.toFixed(0)+' dB', v=>{kneeDb=v; setParamSmooth(comp.knee,v); scheduleCalib();}),
       ctrl('Attack',0,200,1,5, f.ms, v=>setParamSmooth(comp.attack,v/1000)),
-      ctrl('Hold',0,300,1,0, f.ms, v=>holdSec=v/1000),
-      ctrl('Release',10,1000,1,120, f.ms, v=>{ relSec=v/1000; if(ctx.currentTime>=holdUntil)setRelease(relSec); }),
+      ctrl('Hold',0,300,1,0, f.ms, v=>{ holdSec=v/1000; if(useWk) setParamSmooth(comp.hold,v/1000); }),
+      ctrl('Release',10,1000,1,120, f.ms, v=>{ relSec=v/1000; if(useWk) setParamSmooth(comp.release,v/1000); else if(ctx.currentTime>=holdUntil)setRelease(relSec); }),
       ctrl('Makeup',0,24,.5,0, f.db, v=>setParamSmooth(makeup.gain,Math.pow(10,v/20))),
     ],
     buildBody(el){
@@ -208,20 +211,21 @@ function makeComp(){
       inTap.getFloatTimeDomainData(compBuf); let p=0; for(let i=0;i<compBuf.length;i++){const a=Math.abs(compBuf[i]); if(a>p)p=a;}
       const target = playing ? 20*log10(p+1e-9) : -120;
       const now=ctx.currentTime, dt=clamp(now-lastT,0,0.1); lastT=now;
-      // Start/re-arm hold whenever the signal enters the compressor's soft knee.
-      // The native release maximum is one second; it keeps the current reduction in
-      // place as closely as the node can without a custom processor.
-      if(playing && holdSec>0 && target>thresholdDb-kneeDb/2) holdUntil=now+holdSec;
-      const holding=playing && holdSec>0 && now<holdUntil;
-      setRelease(holding?1:relSec);
+      // Native mode emulates Hold by stretching the release to the node's 1 s maximum while the
+      // window is armed; AudioWorklet mode does a true sample-accurate hold inside the processor.
+      if(!useWk){
+        if(playing && holdSec>0 && target>thresholdDb-kneeDb/2) holdUntil=now+holdSec;
+        const holding=playing && holdSec>0 && now<holdUntil;
+        setRelease(holding?1:relSec);
+      }
       // Move the operating point with the compressor's own ballistics instead of the raw amplitude:
       // a one-pole follower using attack when the level rises and the active release when it falls.
-      const tau = target>inDb ? comp.attack.value : activeRelease;
+      const tau = target>inDb ? comp.attack.value : (useWk ? comp.release.value : activeRelease);
       inDb += (target-inDb) * (tau>0 ? 1-Math.exp(-dt/tau) : 1);
       const gr=-comp.reduction;
       if(bar){ bar.style.width=clamp(gr/24*100,0,100)+'%'; dbEl.textContent=gr<0.1?'0 dB':'-'+gr.toFixed(1)+' dB'; }
       if(cv) drawComp(cv,comp,makeup,inDb);
-      if(tcv) drawCompTime(tcv,comp,makeup,relSec,holdSec);
+      if(tcv) drawCompTime(tcv,comp,makeup,relSec,holdSec,useWk);
     }
   };
   return fx;
@@ -237,40 +241,55 @@ function makeDeess(){
   const peak=ctx.createBiquadFilter(); peak.type='peaking'; peak.Q.value=1.6; peak.gain.value=0;
   input.connect(peak); peak.connect(output);                  // main path: the dynamic notch
 
-  // ---- side-chain detector on the sibilance band -> drives peak.gain ----
+  // ---- side-chain detector on the sibilance band -> drives peak.gain (the cut, in dB) ----
+  const useWk = workletMode && workletReady;                  // AudioWorklet Mode: real sidechain ballistics
   const bp=ctx.createBiquadFilter(); bp.type='bandpass'; bp.Q.value=1.6;
-  const rect=ctx.createWaveShaper(); rect.oversample='none';
-  const NR=2048, rc=new Float32Array(NR); for(let i=0;i<NR;i++) rc[i]=Math.abs(i/(NR-1)*2-1); rect.curve=rc;  // |x|
-  const det=ctx.createGain(); det.gain.value=RECT2PEAK;       // rectified-mean → peak (bandpass passband is unity-gain, so this calibrates the in-band level)
-  const env=ctx.createBiquadFilter(); env.type='lowpass'; env.Q.value=0.6; env.frequency.value=20;  // ~8 ms envelope
-  input.connect(bp); bp.connect(rect); rect.connect(det); det.connect(env);
-
-  // ---- transfer: band envelope (dB) -> peaking cut (dB, <=0) ----
-  let thDb=-34, ratio=6, maxCut=24;
-  const shaper=ctx.createWaveShaper(); shaper.oversample='none';
+  input.connect(bp);
+  let thDb=-34, ratio=6, maxCut=24;                           // also read by the visualizer
   const NS=2048, sc=new Float32Array(NS);
-  const buildCurve=()=>{ for(let i=0;i<NS;i++){
+  let rect, det, env, shaper, wk;
+  const buildCurve=()=>{ if(useWk) return;                    // worklet evaluates this cut curve per-sample
+    for(let i=0;i<NS;i++){
       const amp=Math.abs(i/(NS-1)*2-1), dB=20*log10(Math.max(1e-6,amp)), x=dB-thDb;
       sc[i]= x>0 ? -clamp((1-1/ratio)*x, 0, maxCut) : 0;       // above threshold: cut grows with the excess
     } shaper.curve=sc; };
-  buildCurve();
-  env.connect(shaper); shaper.connect(peak.gain);             // modulate the peaking gain (0 dB at rest)
-  const cutTap=ctx.createAnalyser(); cutTap.fftSize=256; shaper.connect(cutTap);   // live cut, for meter + graph
+  const cutTap=ctx.createAnalyser(); cutTap.fftSize=256;       // live cut (dB), for meter + graph
   const cutBuf=new Float32Array(cutTap.fftSize);
+  if(useWk){
+    wk=createDynNode('deesser'); wk.knee.value=0; wk.ratio.value=ratio; wk.threshold.value=thDb; wk.range.value=-maxCut;
+    bp.connect(wk); wk.connect(peak.gain); wk.connect(cutTap); // worklet emits the cut (dB) straight onto the peaking gain
+  } else {
+    rect=ctx.createWaveShaper(); rect.oversample='none';
+    const NR=2048, rc=new Float32Array(NR); for(let i=0;i<NR;i++) rc[i]=Math.abs(i/(NR-1)*2-1); rect.curve=rc;  // |x|
+    det=ctx.createGain(); det.gain.value=RECT2PEAK;            // rectified-mean → peak (bandpass passband is unity-gain)
+    env=ctx.createBiquadFilter(); env.type='lowpass'; env.Q.value=0.6; env.frequency.value=20;  // ~8 ms envelope
+    shaper=ctx.createWaveShaper(); shaper.oversample='none';
+    bp.connect(rect); rect.connect(det); det.connect(env);
+    buildCurve();
+    env.connect(shaper); shaper.connect(peak.gain);           // modulate the peaking gain (0 dB at rest)
+    shaper.connect(cutTap);
+  }
   const viz=ctx.createBiquadFilter(); viz.type='peaking'; viz.Q.value=1.6;   // off-graph twin of peak, drawn by drawDeess
 
   const setFreq=v=>{ setParamSmooth(peak.frequency,v); setParamSmooth(bp.frequency,v); };
   const setWidth=v=>{ setParamSmooth(peak.Q,v); setParamSmooth(bp.Q,v); viz.Q.value=v; };
-  const setReact=ms=>{ setParamSmooth(env.frequency,clamp(1000/(2*Math.PI*ms),1,500)); };   // detector smoothing; 1 Hz floor, like the gate/expander
+  const setReact=ms=>{ if(useWk){ const t=ms/1000; setParamSmooth(wk.attack,t); setParamSmooth(wk.release,t); }   // symmetric (ducking == recovery)
+                       else setParamSmooth(env.frequency,clamp(1000/(2*Math.PI*ms),1,500)); };   // native detector smoothing; 1 Hz floor
+  // de-essing is downward compression on the band, so the mapping is direct: Attack = ducking onset, Release = recovery
+  const setAttack =ms=>{ if(useWk) setParamSmooth(wk.attack ,ms/1000); };
+  const setRelease=ms=>{ if(useWk) setParamSmooth(wk.release,ms/1000); };
   let cv=null, bar=null, dbEl=null;
   const fx={type:'deess', title:'De-esser', input, output,
     controls:[
       ctrl('Frequency',2000,12000,10,6500, f.hz, setFreq),
       ctrl('Band Q',0.5,4,.1,1.6, f.q, setWidth),
-      ctrl('Detector threshold',-60,0,.5,thDb, f.db, v=>{thDb=v; buildCurve();}),
-      ctrl('Ratio',1,20,.1,ratio, f.x, v=>{ratio=v; buildCurve();}),
-      ctrl('Range',3,30,1,24, v=>v+' dB', v=>{maxCut=v; buildCurve();}),  // max attenuation depth (was a hardcoded 24 dB)
-      ctrl('Response',2,160,1,8, f.ms, setReact),  // symmetric detector — same time for ducking + recovery (bound)
+      ctrl('Detector threshold',-60,0,.5,thDb, f.db, v=>{thDb=v; if(useWk)setParamSmooth(wk.threshold,v); else buildCurve();}),
+      ctrl('Ratio',1,20,.1,ratio, f.x, v=>{ratio=v; if(useWk)setParamSmooth(wk.ratio,v); else buildCurve();}),
+      ctrl('Range',3,30,1,24, v=>v+' dB', v=>{maxCut=v; if(useWk)setParamSmooth(wk.range,-v); else buildCurve();}),  // max attenuation depth
+      ...(useWk
+        ? [ ctrl('Attack',1,100,1,8, f.ms, setAttack),     // ducking onset
+            ctrl('Release',5,300,1,8, f.ms, setRelease) ]  // recovery
+        : [ ctrl('Response',2,160,1,8, f.ms, setReact) ]), // native: one symmetric detector
     ],
     buildBody(el){
       const lbl=document.createElement('div'); lbl.className='sub'; lbl.style.margin='0 0 6px';
@@ -648,12 +667,15 @@ function makeRTA(){
 }
 
 function makeLimiter(){
-  // Native peak-safety compressor: useful for illustrating gain reduction, but it has
-  // neither an exposed look-ahead path nor true-peak detection, so it is not a brickwall limiter.
+  // Two implementations. Native fallback: a peak-safety compressor (no look-ahead, so not a true
+  // brickwall). AudioWorklet Mode: a look-ahead processor that holds gain down across the look-ahead
+  // window, giving a real (near true-peak) brickwall ceiling.
   const input=ctx.createGain(), output=ctx.createGain();
-  const lim=ctx.createDynamicsCompressor();
-  lim.knee.value=0; lim.ratio.value=20; lim.attack.value=.002; lim.release.value=.12;
-  const autoComp=ctx.createGain();                  // cancels the node's built-in automatic makeup
+  const useWk = workletMode && workletReady;        // AudioWorklet Mode: true look-ahead brickwall limiting
+  const lim = useWk ? createDynNode('limiter',{maxLookahead:0.02}) : ctx.createDynamicsCompressor();
+  if(useWk){ lim.knee.value=0; lim.ratio.value=1000; }   // brickwall (ratio→∞); the high ratio also makes drawLimiter's transfer curve read flat
+  else { lim.knee.value=0; lim.ratio.value=20; lim.attack.value=.002; lim.release.value=.12; }
+  const autoComp=ctx.createGain();                  // cancels the NATIVE node's automatic makeup (worklet has none, stays unity)
   const inGain=ctx.createGain();                    // drive level into the fixed ceiling (loudness)
   const inTap=ctx.createAnalyser(); inTap.fftSize=1024;
   input.connect(inGain); inGain.connect(inTap); inGain.connect(lim); lim.connect(autoComp); autoComp.connect(output);   // meter the driven level
@@ -662,13 +684,16 @@ function makeLimiter(){
   let calibT=null;
   const calibrate=()=>measureCompMakeup(lim.threshold.value,lim.ratio.value,lim.knee.value)
     .then(am=>autoComp.gain.setTargetAtTime(1/am, ctx.currentTime, .02)).catch(()=>{});
-  const scheduleCalib=()=>{ if(calibT)clearTimeout(calibT); calibT=setTimeout(calibrate,60); };
-  let cv=null, bar=null, dbEl=null, inDb=-120, lastT=0;   // inDb = ballistic operating-point level
+  const scheduleCalib = useWk ? ()=>{} : (()=>{ if(calibT)clearTimeout(calibT); calibT=setTimeout(calibrate,60); });
+  let cv=null, tcv=null, bar=null, dbEl=null, inDb=-120, lastT=0;   // inDb = ballistic operating-point level
   const fx={type:'limiter', title:'Limiter', input, output, comp:lim,
     controls:[
       ctrl('Input',0,24,.5,0, f.db, v=>setParamSmooth(inGain.gain,Math.pow(10,v/20))),
-      ctrl('Threshold',-24,0,.1,-0.3, f.db, v=>{setParamSmooth(lim.threshold,v); scheduleCalib();}),
+      ctrl(useWk?'Ceiling':'Threshold',-24,0,.1,-0.3, f.db, v=>{setParamSmooth(lim.threshold,v); scheduleCalib();}),  // a true brickwall ceiling in worklet mode
       ctrl('Release',10,500,1,120, f.ms, v=>setParamSmooth(lim.release,v/1000)),
+      // look-ahead only exists in worklet mode; appended last so the native↔worklet rebuild keeps the
+      // shared controls aligned by index (Input / Threshold|Ceiling / Release map 1:1, this one is extra)
+      ...(useWk ? [ctrl('Look-ahead',0,20,0.1,5, f.ms, v=>setParamSmooth(lim.lookahead,v/1000))] : []),
     ],
     buildBody(el){
       const row=document.createElement('div'); row.className='fxrow';
@@ -682,6 +707,11 @@ function makeLimiter(){
       fx.controls.forEach(c=>grid.appendChild(buildControl(c)));
       right.appendChild(grid);
       row.append(left,right); el.appendChild(row);
+      const tl=document.createElement('div'); tl.className='sub'; tl.style.margin='14px 0 6px';
+      tl.textContent = useWk ? 'Time domain · look-ahead brickwall — output clamps flat at the ceiling'
+                             : 'Time domain · peak compressor — fast attack, so the transient overshoots the ceiling';
+      el.appendChild(tl);
+      tcv=document.createElement('canvas'); tcv.width=600; tcv.height=130; el.appendChild(tcv);
     },
     frame(){
       inTap.getFloatTimeDomainData(compBuf); let p=0; for(let i=0;i<compBuf.length;i++){const a=Math.abs(compBuf[i]); if(a>p)p=a;}
@@ -691,42 +721,53 @@ function makeLimiter(){
       const tau = target>inDb ? lim.attack.value : lim.release.value;
       inDb += (target-inDb) * (tau>0 ? 1-Math.exp(-dt/tau) : 1);
       if(bar){ const gr=-lim.reduction; bar.style.width=clamp(gr/24*100,0,100)+'%'; dbEl.textContent=gr<0.1?'0 dB':'-'+gr.toFixed(1)+' dB'; }
-      if(cv) drawLimiter(cv,lim,inDb);
+      if(cv) drawLimiter(cv,lim,inDb,useWk);
+      if(tcv) drawLimiterTime(tcv,lim,useWk,lim.release.value, useWk?lim.lookahead.value:0);
     }
   };
   return fx;
 }
 
-// Native downward-dynamics engine (no worklet) behind the Noise Gate.
-//   detector:  input -> WaveShaper(|x|) -> lowpass            = envelope follower
-//   transfer:  envelope -> WaveShaper(expansion curve) -> drives a VCA gain (AudioParam)
+// Downward-dynamics engine behind the Noise Gate / Expander.
+//   native fallback:  input -> WaveShaper(|x|) -> lowpass = envelope follower;
+//                     envelope -> WaveShaper(expansion curve) -> drives a VCA gain (AudioParam)
+//   AudioWorklet Mode: a single 'expander' worklet node does detection + the expansion curve per-sample
 // Above the threshold the gain sits at unity; below it the gain drops by up to 'Range' dB,
 // with a slope set by 'Ratio' (a hard knee + high ratio = a gate; a soft knee = an expander).
 function dynEngine(knee, meterLabel){
-  const input=ctx.createGain(), output=ctx.createGain(), vca=ctx.createGain();
+  const useWk = workletMode && workletReady;                   // AudioWorklet Mode: true peak detection + real ballistics
+  const input=ctx.createGain(), output=ctx.createGain();
   const wet=ctx.createGain(), dry=ctx.createGain();
-  input.connect(vca); vca.connect(wet); wet.connect(output);   // processed path
   input.connect(dry); dry.connect(output);                     // dry blend
-  vca.gain.value=0;                                            // gain comes entirely from the control signal
-
-  // ---- detector / sidechain (all native) ----
-  const rect=ctx.createWaveShaper(); rect.oversample='none';
-  const NR=2048, rc=new Float32Array(NR);
-  for(let i=0;i<NR;i++) rc[i]=Math.abs(i/(NR-1)*2-1);          // |x| rectifier
-  rect.curve=rc;
-  const det=ctx.createGain(); det.gain.value=RECT2PEAK;        // rectified-mean → peak, so the threshold reads in dBFS
-  const env=ctx.createBiquadFilter(); env.type='lowpass'; env.Q.value=0.6;  // envelope smoother
-  const shaper=ctx.createWaveShaper(); shaper.oversample='none';
-  input.connect(rect); rect.connect(det); det.connect(env); env.connect(shaper); shaper.connect(vca.gain);
-  const ctlTap=ctx.createAnalyser(); ctlTap.fftSize=256; shaper.connect(ctlTap);   // tap control for the meter
-  const ctlBuf=new Float32Array(ctlTap.fftSize);
   const inTap=ctx.createAnalyser(); inTap.fftSize=1024; input.connect(inTap);      // input peak, for the ballistic operating-point dot
   const inBuf=new Float32Array(inTap.fftSize);
+
+  // processed path: a sample-accurate AudioWorklet expander, or the native VCA + waveshaper detector
+  let vca, rect, det, env, shaper, ctlTap, ctlBuf, wk;
+  if(useWk){
+    wk=createDynNode('expander'); wk.knee.value=knee;          // expGainDb() in the worklet mirrors buildCurve()/gateGainDb()
+    input.connect(wk); wk.connect(wet); wet.connect(output);
+  } else {
+    vca=ctx.createGain(); vca.gain.value=0;                    // gain comes entirely from the control signal
+    input.connect(vca); vca.connect(wet); wet.connect(output); // processed path
+    // ---- detector / sidechain (all native) ----
+    rect=ctx.createWaveShaper(); rect.oversample='none';
+    const NR=2048, rc=new Float32Array(NR);
+    for(let i=0;i<NR;i++) rc[i]=Math.abs(i/(NR-1)*2-1);        // |x| rectifier
+    rect.curve=rc;
+    det=ctx.createGain(); det.gain.value=RECT2PEAK;            // rectified-mean → peak, so the threshold reads in dBFS
+    env=ctx.createBiquadFilter(); env.type='lowpass'; env.Q.value=0.6;  // envelope smoother
+    shaper=ctx.createWaveShaper(); shaper.oversample='none';
+    input.connect(rect); rect.connect(det); det.connect(env); env.connect(shaper); shaper.connect(vca.gain);
+    ctlTap=ctx.createAnalyser(); ctlTap.fftSize=256; shaper.connect(ctlTap);   // tap control for the meter
+    ctlBuf=new Float32Array(ctlTap.fftSize);
+  }
 
   // ---- expansion transfer curve:  envelope amplitude -> gain (0..1) ----
   let thDb=-45, rangeDb=-16, ratio=3;
   const NS=2048, sc=new Float32Array(NS);
   const buildCurve=()=>{
+    if(useWk) return;                                          // worklet evaluates this same curve per-sample in the processor
     for(let i=0;i<NS;i++){
       const amp=Math.abs(i/(NS-1)*2-1), dB=20*log10(Math.max(1e-6,amp)), x=dB-thDb;
       let gDb;
@@ -738,11 +779,17 @@ function dynEngine(knee, meterLabel){
     shaper.curve=sc;
   };
   buildCurve();
-  // Response sets the symmetric detector smoothing. Floor the cutoff at 1 Hz: a sub-Hz biquad on a
-  // 44/48 kHz stream is ill-conditioned (slow DC drift) and so sluggish it latches near the
-  // loud level — which is what used to drag the operating point up to the top-right corner.
-  let relMs=25;
-  const setReact=ms=>{ relMs=ms; setParamSmooth(env.frequency,clamp(1000/(2*Math.PI*ms),1,500)); };  // ms -> cutoff Hz
+  // Native mode: one symmetric "Response" knob smooths the detector (a sub-Hz biquad is ill-conditioned,
+  // so its cutoff is floored at 1 Hz). Worklet mode can separate Attack/Release. NOTE the inversion: for
+  // downward dynamics the *gain reduction* attacks as the signal falls below threshold (the gate closing)
+  // and releases as it climbs back above (opening) — so the user-facing Attack (opening) drives the
+  // worklet's RELEASE coefficient and Release (closing) drives its ATTACK.
+  let atkMs=25, relMs=25;
+  const setReact =ms=>{ atkMs=relMs=ms;
+    if(useWk){ const t=ms/1000; setParamSmooth(wk.attack,t); setParamSmooth(wk.release,t); }
+    else setParamSmooth(env.frequency,clamp(1000/(2*Math.PI*ms),1,500)); };                    // native: ms -> envelope cutoff Hz
+  const setAttack =ms=>{ atkMs=ms; if(useWk) setParamSmooth(wk.release,ms/1000); };   // opening time → worklet release
+  const setRelease=ms=>{ relMs=ms; if(useWk) setParamSmooth(wk.attack ,ms/1000); };   // closing time → worklet attack
   const setMix=v=>{ setParamSmooth(wet.gain,v/100); setParamSmooth(dry.gain,1-v/100); };
   setReact(25); setMix(100);
 
@@ -751,8 +798,10 @@ function dynEngine(knee, meterLabel){
   let opDb=-120, lastT=0;
   let bar=null, dbEl=null;
   return { input, output,
-    setTh:v=>{thDb=v; buildCurve();}, setRange:v=>{rangeDb=v; buildCurve();}, setRatio:v=>{ratio=v; buildCurve();},
-    setReact, setMix,
+    setTh:v=>{thDb=v; if(useWk)setParamSmooth(wk.threshold,v); else buildCurve();},
+    setRange:v=>{rangeDb=v; if(useWk)setParamSmooth(wk.range,v); else buildCurve();},
+    setRatio:v=>{ratio=v; if(useWk)setParamSmooth(wk.ratio,v); else buildCurve();},
+    setReact, setAttack, setRelease, setMix, useWk,
     // current transfer-curve parameters, for the visualizer
     getState:()=>({thDb,rangeDb,ratio,knee}),
     // live operating-point level (dB), smoothed the same (symmetric) way as the gain detector
@@ -763,16 +812,18 @@ function dynEngine(knee, meterLabel){
       let p=0; for(let i=0;i<inBuf.length;i++){ const a=Math.abs(inBuf[i]); if(a>p)p=a; }
       const target=20*log10(p+1e-9);
       const now=ctx.currentTime, dt=clamp(now-lastT,0,0.1); lastT=now;
-      const tau = relMs/1000;     // symmetric: attack and release are bound to the one knob, like the audio
+      const tau = (target>opDb ? atkMs : relMs)/1000;   // dot rises at the opening time, falls at the closing time
       opDb += (target-opDb) * (tau>0 ? 1-Math.exp(-dt/tau) : 1);
       return opDb;
     },
     mount(el){ const w=document.createElement('div'); w.className='metrow'; w.style.marginTop='10px';
       w.innerHTML='<span style="width:auto">'+meterLabel+'</span><div class="meterbar gr" style="flex:1"><div></div></div><span class="db"></span>';
       el.appendChild(w); bar=w.querySelector('.meterbar>div'); dbEl=w.querySelector('.db'); },
-    frame(){ if(!bar)return; ctlTap.getFloatTimeDomainData(ctlBuf);
-      let s=0; for(let i=0;i<ctlBuf.length;i++)s+=ctlBuf[i]; const g=clamp(s/ctlBuf.length,0,1);
-      const r=playing? clamp(-20*log10(g+1e-9),0,60):0;
+    frame(){ if(!bar)return;
+      let r;
+      if(useWk){ r=playing? clamp(-wk.reduction,0,60):0; }                          // gain reduction reported by the processor
+      else { ctlTap.getFloatTimeDomainData(ctlBuf); let s=0; for(let i=0;i<ctlBuf.length;i++)s+=ctlBuf[i];
+        const g=clamp(s/ctlBuf.length,0,1); r=playing? clamp(-20*log10(g+1e-9),0,60):0; }
       bar.style.width=clamp(r/24*100,0,100)+'%'; dbEl.textContent=r<0.1?'0 dB':'-'+r.toFixed(1)+' dB'; }
   };
 }
@@ -785,7 +836,10 @@ function makeGate(){
     controls:[
       ctrl('Detector threshold',-80,0,.5,-45, f.db, e.setTh),
       ctrl('Range',-80,0,1,-60, f.db, e.setRange),      // depth of cut (−80 ≈ full mute)
-      ctrl('Response',2,160,1,15, f.ms, e.setReact),  // one symmetric detector smooths both ways (bound); capped at ~160 ms (1 Hz floor)
+      ...(e.useWk
+        ? [ ctrl('Attack',1,200,1,15, f.ms, e.setAttack),     // opening time — how fast the gate fires
+            ctrl('Release',5,1000,1,15, f.ms, e.setRelease) ] // closing time — how fast it shuts again
+        : [ ctrl('Response',2,160,1,15, f.ms, e.setReact) ]), // native: one symmetric detector (1 Hz floor)
     ],
     buildBody(el){
       const row=document.createElement('div'); row.className='fxrow';
@@ -814,7 +868,10 @@ function makeExpander(){
       ctrl('Detector threshold',-80,0,.5,-40, f.db, e.setTh),
       ctrl('Ratio',1,8,.1,2, f.x, e.setRatio),          // slope below threshold (gate ≈ 20:1)
       ctrl('Range',-60,0,1,-30, f.db, e.setRange),       // max downward expansion (depth)
-      ctrl('Response',2,160,1,60, f.ms, e.setReact),  // one symmetric detector smooths both ways (bound); capped at ~160 ms (1 Hz floor)
+      ...(e.useWk
+        ? [ ctrl('Attack',1,200,1,60, f.ms, e.setAttack),     // opening time
+            ctrl('Release',5,1000,1,60, f.ms, e.setRelease) ] // closing time
+        : [ ctrl('Response',2,160,1,60, f.ms, e.setReact) ]), // native: one symmetric detector (1 Hz floor)
     ],
     buildBody(el){
       const row=document.createElement('div'); row.className='fxrow';
@@ -1091,23 +1148,21 @@ function makeMod(){
   return fx;
 }
 
-// Loudness estimate (ITU-R BS.1770 / EBU R128-inspired), all native: K-weighting via two
-// biquads, per-channel mean-square from analysers, momentary (400 ms) + short-term (3 s) windows +
-// gated integrated. Pass-through (meter only). Short-term history scrolls right→left.
+// Loudness estimate (ITU-R BS.1770 / EBU R128-inspired): K-weighting via two biquads, then momentary
+// (400 ms) + short-term (3 s) windows + gated integrated. Pass-through (meter only). Native fallback reads
+// the K-weighted signal from analysers at frame rate; Precision mode integrates the mean-square
+// sample-accurately in a worklet (no frame-rate sampling error), updating at the standard 10 Hz.
 function makeLoudness(){
+  const useWk = workletMode && workletReady;
   const input=ctx.createGain(), output=ctx.createGain();
   input.connect(output);                                                                           // pass-through
   const hp=ctx.createBiquadFilter(); hp.type='highpass'; hp.frequency.value=38.135; hp.Q.value=.500327;    // RLB high-pass
   const hs=ctx.createBiquadFilter(); hs.type='highshelf'; hs.frequency.value=1681.974; hs.Q.value=.707175; hs.gain.value=3.99984; // K-weighting high-shelf
   input.connect(hp); hp.connect(hs);
-  const ksplit=ctx.createChannelSplitter(2); hs.connect(ksplit);
-  const anL=ctx.createAnalyser(), anR=ctx.createAnalyser(); anL.fftSize=anR.fftSize=1024;
-  ksplit.connect(anL,0); ksplit.connect(anR,1);
-  const bL=new Float32Array(anL.fftSize), bR=new Float32Array(anR.fftSize);
 
   const OFF=-0.691;                                                                                // BS.1770 calibration offset
   const lufs=p=> p>1e-12 ? OFF+10*Math.log10(p) : -70;
-  let blocks=[], gate=[], histM=[], histS=[], histI=[], integ=-70, lastG=0, lastH=0, target=-14;
+  let gate=[], histM=[], histS=[], histI=[], integ=-70, target=-14, M=-70, S=-70;
   const histOn={M:false, S:true, I:false};   // which readouts to plot in the history (multi-select)
   const recompInteg=()=>{                                                                          // two-pass gating
     const pAbs=Math.pow(10,(-70-OFF)/10);                                                          // -70 LUFS absolute gate (power)
@@ -1117,6 +1172,31 @@ function makeLoudness(){
     let s2=0,c2=0; for(const p of gate){ if(p>pAbs && p>=pRel){s2+=p;c2++;} }
     integ = c2? OFF+10*Math.log10(s2/c2) : -70;
   };
+  // one 100 ms gating block: mPow = 400 ms momentary power, sPow = 3 s short-term power (both = mean of L²+R²)
+  const pushBlock=(mPow,sPow)=>{
+    M=lufs(mPow); S=lufs(sPow);
+    gate.push(mPow); if(gate.length>36000) gate.shift();                                           // 1 h cap on the integrated buffer
+    recompInteg();
+    histM.push(M); histS.push(S); histI.push(integ);
+    if(histM.length>600){ histM.shift(); histS.shift(); histI.shift(); }
+  };
+  const reset=()=>{ gate=[]; histM=[]; histS=[]; histI=[]; integ=-70; M=S=-70; };
+
+  // --- measurement path: a sample-accurate AudioWorklet integrator, or native analysers at frame rate ---
+  let anL, anR, bL, bR, blocks, lastG=0, lastH=0;
+  if(useWk){
+    const wk=new AudioWorkletNode(ctx,'lufs',{ numberOfInputs:1, numberOfOutputs:1, outputChannelCount:[1],
+      channelCount:2, channelCountMode:'explicit', channelInterpretation:'speakers' });
+    const sink=ctx.createGain(); sink.gain.value=0;                                                // silent sink keeps the (output-less) integrator in the live graph, so it's pulled
+    hs.connect(wk); wk.connect(sink); sink.connect(output);
+    wk.port.onmessage=e=>{ if(playing) pushBlock(e.data.m, e.data.s); };                            // sample-accurate 100 ms blocks
+  } else {
+    const ksplit=ctx.createChannelSplitter(2); hs.connect(ksplit);
+    anL=ctx.createAnalyser(); anR=ctx.createAnalyser(); anL.fftSize=anR.fftSize=1024;
+    ksplit.connect(anL,0); ksplit.connect(anR,1);
+    bL=new Float32Array(anL.fftSize); bR=new Float32Array(anR.fftSize); blocks=[];
+  }
+
   let cv=null;
   const fx={type:'lufs', title:'Loudness (LUFS)', input, output,
     controls:[ ctrl('Reference',-31,-9,1,-14, v=>v+' LUFS', v=>{target=v;}) ],
@@ -1128,7 +1208,7 @@ function makeLoudness(){
         b.onclick=()=>{ histOn[k]=!histOn[k]; b.classList.toggle('on',histOn[k]); if(!playing)drawAll(); }; bar.appendChild(b); });
       const sp=document.createElement('span'); sp.style.flex='1'; bar.appendChild(sp);
       const rst=document.createElement('button'); rst.className='bandbtn'; rst.textContent='Reset'; rst.title='Restart integrated measurement & history';
-      rst.onclick=()=>{ gate=[]; histM=[]; histS=[]; histI=[]; integ=-70; if(!playing)drawAll(); };
+      rst.onclick=()=>{ reset(); if(!playing)drawAll(); };
       bar.append(rst); el.appendChild(bar);
       cv=document.createElement('canvas'); cv.width=600; cv.height=200; el.appendChild(cv);
       const grid=document.createElement('div'); grid.className='grid'; grid.style.marginTop='12px';
@@ -1136,19 +1216,19 @@ function makeLoudness(){
     },
     frame(){
       if(!cv) return;
-      const now=ctx.currentTime;
-      if(playing){
+      if(!useWk && playing){                                                                        // native: sample analysers at frame rate, accumulate 100 ms blocks
+        const now=ctx.currentTime;
         anL.getFloatTimeDomainData(bL); anR.getFloatTimeDomainData(bR);
         let sL=0,sR=0; for(let i=0;i<bL.length;i++){ sL+=bL[i]*bL[i]; sR+=bR[i]*bR[i]; }
-        blocks.push({t:now, p:sL/bL.length + sR/bR.length});                                       // L+R K-weighted power
+        blocks.push({t:now, p:sL/bL.length + sR/bR.length});                                        // L+R K-weighted power
         while(blocks.length && blocks[0].t < now-3) blocks.shift();
+        let sM=0,nM=0,sS=0,nS=0;
+        for(const b of blocks){ if(b.t>=now-0.4){sM+=b.p;nM++;} sS+=b.p; nS++; }
+        M=nM?lufs(sM/nM):-70; S=nS?lufs(sS/nS):-70;
+        if(now-lastG>=0.1){ lastG=now; if(nM){ gate.push(sM/nM); if(gate.length>36000) gate.shift(); } recompInteg(); }
+        if(now-lastH>=0.1){ lastH=now; histM.push(M); histS.push(S); histI.push(integ);
+          if(histM.length>600){ histM.shift(); histS.shift(); histI.shift(); } }
       }
-      let sM=0,nM=0,sS=0,nS=0;
-      for(const b of blocks){ if(b.t>=now-0.4){sM+=b.p;nM++;} sS+=b.p; nS++; }
-      const M=nM?lufs(sM/nM):-70, S=nS?lufs(sS/nS):-70;
-      if(playing && now-lastG>=0.1){ lastG=now; if(nM){ gate.push(sM/nM); if(gate.length>36000) gate.shift(); } recompInteg(); }
-      if(playing && now-lastH>=0.1){ lastH=now; histM.push(M); histS.push(S); histI.push(integ);
-        if(histM.length>600){ histM.shift(); histS.shift(); histI.shift(); } }
       const series=[]; if(histOn.M)series.push({d:histM,c:'#8a96a6'}); if(histOn.S)series.push({d:histS,c:'#4fc3f7'}); if(histOn.I)series.push({d:histI,c:'#ffb74d'});
       drawLufs(cv, series, M, S, integ, target);
     }

@@ -150,9 +150,11 @@ function drawComp(cv,comp,makeup,inDb){
 }
 
 // ============================================================ compressor time-domain step response (input/output level + gain reduction over time)
-// An illustrative one-pole burst response. DynamicsCompressorNode does not expose its
+// An illustrative one-pole burst response. The native DynamicsCompressorNode does not expose its
 // internal detector, so this explains the controls without claiming a sample-exact trace.
-function drawCompTime(cv,comp,makeup,relSec,holdSec){
+// trueHold (AudioWorklet Mode): the processor performs a real sample-accurate hold, so the reduction
+// stays perfectly flat across the hold window; native mode emulates Hold with a 1 s release decay.
+function drawCompTime(cv,comp,makeup,relSec,holdSec,trueHold){
   const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
   const xOf=i=>i/(w-1)*w;
   const T=comp.threshold.value, R=comp.ratio.value, W=comp.knee.value, atk=comp.attack.value, mk=20*log10(makeup.gain.value+1e-9);
@@ -169,8 +171,8 @@ function drawCompTime(cv,comp,makeup,relSec,holdSec){
     const t=i*dt, inDb=(t<jumpT||t>=dropT)?quietDb:loudDb;
     const targetGR=Math.max(0, inDb-compCurve(inDb,T,R,W));
     if(targetGR>=grC) holdUntil=t+holdSec;
-    const tau = targetGR>grC ? atk : (t<holdUntil ? 1 : relSec);
-    grC += (targetGR-grC) * (tau>0 ? 1-Math.exp(-dt/tau) : 1);
+    const tau = targetGR>grC ? atk : (t<holdUntil ? (trueHold?Infinity:1) : relSec);   // hold: flat (worklet) vs 1 s decay (native)
+    grC += (targetGR-grC) * (tau>0 ? 1-Math.exp(-dt/tau) : 1);                          // tau=Infinity → factor 0 → reduction held flat
     inA[i]=inDb; outA[i]=inDb-grC+mk;
   }
   // auto-fit the dB axis to the content so the output line stays on-screen under heavy gain reduction (or makeup boost)
@@ -227,7 +229,7 @@ function drawCompTime(cv,comp,makeup,relSec,holdSec){
 }
 
 // ============================================================ native peak-compressor transfer curve (not a brickwall)
-function drawLimiter(cv,lim,inDb){
+function drawLimiter(cv,lim,inDb,useWk){
   const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
   const lo=-60, hi=0, sp=hi-lo;
   const xOf=db=>(db-lo)/sp*w, yOf=db=>h-(db-lo)/sp*h;
@@ -240,9 +242,9 @@ function drawLimiter(cv,lim,inDb){
   g.fillStyle='rgba(239,83,80,0.07)'; g.fillRect(0,0,w,yOf(T));
   // 1:1 diagonal (no-limiting reference)
   g.strokeStyle='#3a4654'; g.setLineDash([4,4]); g.beginPath(); g.moveTo(xOf(lo),yOf(lo)); g.lineTo(xOf(hi),yOf(hi)); g.stroke(); g.setLineDash([]);
-  // threshold line
+  // threshold / ceiling line
   g.strokeStyle='rgba(239,83,80,.5)'; g.setLineDash([5,3]); g.beginPath(); g.moveTo(0,yOf(T)); g.lineTo(w,yOf(T)); g.stroke(); g.setLineDash([]);
-  g.fillStyle='rgba(239,83,80,.85)'; g.fillText('threshold', 3, yOf(T)-3);
+  g.fillStyle='rgba(239,83,80,.85)'; g.fillText(useWk?'ceiling':'threshold', 3, yOf(T)-3);
   // transfer curve
   g.strokeStyle='#ef5350'; g.lineWidth=2; g.beginPath();
   for(let i=0;i<=w;i++){ const Lin=lo+i/w*sp; const out=clamp(compCurve(Lin,T,R,W), lo-12, hi+12); i?g.lineTo(i,yOf(out)):g.moveTo(i,yOf(out)); }
@@ -252,6 +254,63 @@ function drawLimiter(cv,lim,inDb){
     g.strokeStyle='rgba(79,195,247,.35)'; g.beginPath(); g.moveTo(xOf(Lin),h); g.lineTo(xOf(Lin),yOf(out)); g.lineTo(0,yOf(out)); g.stroke();
     g.fillStyle='#4fc3f7'; g.beginPath(); g.arc(xOf(Lin),yOf(out),3.6,0,7); g.fill();
   }
+}
+
+// ============================================================ limiter time-domain — look-ahead vs overshoot
+// Modeled transient hitting the ceiling. AudioWorklet Mode: look-ahead pulls the gain down BEFORE the
+// peak lands, so the output clamps flat at the ceiling. Native: no look-ahead, so the fast-attack gain
+// reduction only starts once the peak arrives → a brief overshoot above the ceiling (highlighted red)
+// before it settles. (Illustrative, not a sample-exact capture.)
+function drawLimiterTime(cv, lim, useWk, relSec, laSec){
+  const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
+  const ceil=lim.threshold.value;
+  const LA = useWk ? Math.max(0,laSec||0) : 0;             // look-ahead (s), from the slider
+  const atk = useWk ? Math.max(LA*0.2,0.0003) : 0.002;     // gain-reduction attack (s), tied to the window (matches the processor)
+  const rel = clamp(relSec,0.005,0.5);
+  const quietDb = ceil-16, loudDb = ceil+9;                // a transient that punches 9 dB over the ceiling
+  const pre=0.008, loud=0.030, relShow=Math.min(rel*3,0.06);
+  const jumpT=pre+LA, dropT=jumpT+loud;                    // peak placed so the look-ahead pre-ramp fits on-screen
+  const totalT=clamp(jumpT+loud+LA+relShow+0.008,.04,.2);
+  const inDbAt=t=>(t<jumpT||t>=dropT)?quietDb:loudDb;
+  const N=w, dt=totalT/N, inA=new Float32Array(N), outA=new Float32Array(N);
+  let gr=0, holdUntil=-1;
+  for(let i=0;i<N;i++){
+    const t=i*dt, det=inDbAt(t+LA), tgt=Math.max(0,det-ceil);   // look-ahead: detector sees the signal LA early
+    if(tgt>=gr){ gr+=(tgt-gr)*(atk>0?1-Math.exp(-dt/atk):1); holdUntil=t+LA; }   // hold across the look-ahead window
+    else if(t>=holdUntil) gr+=(tgt-gr)*(rel>0?1-Math.exp(-dt/rel):1);
+    inA[i]=inDbAt(t); outA[i]=inDbAt(t)-gr;
+  }
+  const lo=Math.min(quietDb-3, ceil-18), hi=loudDb+3, sp=hi-lo;
+  const yOf=db=>h-(clamp(db,lo,hi)-lo)/sp*h, xOf=i=>i/(N-1)*w;
+  // grid + dB labels
+  g.strokeStyle='#1c232d'; g.fillStyle='#5b6675'; g.font='9px system-ui'; g.lineWidth=1;
+  for(let d=Math.ceil(hi/6)*6; d>=lo; d-=6){ const y=yOf(d); g.beginPath();g.moveTo(0,y);g.lineTo(w,y);g.stroke(); g.fillText(d+' dB',3,y-2); }
+  // time ticks (ms)
+  const niceStep=v=>{ const p=Math.pow(10,Math.floor(log10(v))), q=v/p; return (q<1.5?1:q<3.5?2:q<7.5?5:10)*p; };
+  const step=niceStep(totalT/5); let ti=0;
+  for(let t=step;t<totalT-step*.5;t+=step){ const x=t/totalT*w; g.strokeStyle='#1c232d'; g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke();
+    g.fillStyle='#5b6675'; g.fillText(Math.round(t*1000)+(ti++?'':' ms'),x+2,h-4); }
+  // ceiling line
+  const cy=yOf(ceil); g.strokeStyle='rgba(239,83,80,.6)'; g.setLineDash([5,3]); g.beginPath();g.moveTo(0,cy);g.lineTo(w,cy);g.stroke(); g.setLineDash([]);
+  g.fillStyle='rgba(239,83,80,.9)'; g.fillText('ceiling',w-40,cy-3);
+  // gain-reduction band (between input above and output below)
+  g.fillStyle='rgba(255,183,77,.13)'; g.beginPath();
+  for(let i=0;i<N;i++){ i?g.lineTo(xOf(i),yOf(inA[i])):g.moveTo(xOf(i),yOf(inA[i])); }
+  for(let i=N-1;i>=0;i--) g.lineTo(xOf(i),yOf(outA[i])); g.closePath(); g.fill();
+  // overshoot highlight: wherever the output rises above the ceiling (native), fill red up to the ceiling
+  g.fillStyle='rgba(239,83,80,.40)';
+  for(let i=0;i<N;i++){ if(outA[i]>ceil){ const y=yOf(outA[i]); g.fillRect(xOf(i),y,Math.ceil(w/N)+1,cy-y); } }
+  // input (faint) + output (red)
+  g.strokeStyle='rgba(120,132,148,.85)'; g.lineWidth=1; g.beginPath();
+  for(let i=0;i<N;i++){ i?g.lineTo(xOf(i),yOf(inA[i])):g.moveTo(xOf(i),yOf(inA[i])); } g.stroke();
+  g.strokeStyle='#ef5350'; g.lineWidth=2; g.beginPath();
+  for(let i=0;i<N;i++){ i?g.lineTo(xOf(i),yOf(outA[i])):g.moveTo(xOf(i),yOf(outA[i])); } g.stroke();
+  // caption + legend
+  g.fillStyle='#7a8494'; g.font='9px system-ui';
+  g.fillText(!useWk ? 'no look-ahead · transient overshoots, then settles'
+            : LA>0 ? 'look-ahead '+Math.round(LA*1000)+' ms · output clamps flat at the ceiling'
+                   : 'look-ahead 0 ms · no anticipation → transient overshoots', 6, 11);
+  g.fillStyle='#5b6675'; g.fillText('input',5,h-4); g.fillStyle='#ef5350'; g.fillText('output',38,h-4);
 }
 
 // ============================================================ noise-gate transfer curve (in→out, downward expansion below threshold)

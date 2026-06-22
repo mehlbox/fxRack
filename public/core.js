@@ -20,6 +20,11 @@ let startCtxTime=0, startOffset=0, rafId=0;
 const effects=[];           // ordered chain
 let nextId=1;
 
+// "Precision mode" (the UI name) — AudioWorklet-backed, opt-in, default off. When on, the dynamics
+// effects build worklet graphs with sample-accurate ballistics; when off, they use the native-node
+// fallback. The module is loaded lazily the first time the mode is enabled (addModule is async + per-context).
+let workletMode=false, workletReady=false, workletLoadP=null;
+
 // The rack is deliberately a stereo processor. Web Audio up-mixes mono files and
 // down-mixes larger layouts using its standard speaker interpretation before they
 // reach any effect, meter, or goniometer.
@@ -70,6 +75,36 @@ function ensureCtx(){
 }
 
 function setMasterGain(db){ setParamSmooth(masterGain.gain,Math.pow(10,db/20)); }
+
+// Load the worklet module once (per context). Resolves true when 'dynamics' is registered and
+// ready to instantiate, false if unsupported or the fetch fails — callers fall back to native.
+function ensureWorklet(){
+  if(workletReady) return Promise.resolve(true);
+  if(!ctx || !ctx.audioWorklet) return Promise.resolve(false);
+  if(!workletLoadP){
+    workletLoadP = ctx.audioWorklet.addModule('worklets.js')
+      .then(()=>{ workletReady=true; return true; })
+      .catch(err=>{ workletLoadP=null; console.error('AudioWorklet load failed',err); return false; });
+  }
+  return workletLoadP;
+}
+
+// Build the 'dynamics' worklet node and make it quack like the native dynamics nodes the rest of the
+// app reads: the same-named AudioParams (.threshold/.ratio/.knee/.attack/.release/.hold/.range) plus a
+// live .reduction in dB (negative, like DynamicsCompressorNode.reduction), updated from the processor.
+function createDynNode(mode,opts){
+  opts=opts||{};
+  const node=new AudioWorkletNode(ctx,'dynamics',{
+    numberOfInputs:1, numberOfOutputs:1,
+    outputChannelCount:[ mode==='deesser'?1:2 ],            // de-esser emits a mono dB control signal
+    channelCount:2, channelCountMode:'explicit', channelInterpretation:'speakers',
+    processorOptions:{ mode, maxLookahead:opts.maxLookahead||0 }   // ring sized to the max; 'lookahead' param picks the read offset
+  });
+  ['threshold','ratio','knee','attack','release','hold','range','lookahead'].forEach(p=>{ node[p]=node.parameters.get(p); });
+  node.reduction=0;                                         // dB (<=0); the processor posts its current value
+  node.port.onmessage=e=>{ node.reduction=e.data; };
+  return node;
+}
 
 // Each effect keeps a permanent native dry/wet wrapper. Bypassing becomes a short
 // crossfade and its internal state remains warm instead of being disconnected.
