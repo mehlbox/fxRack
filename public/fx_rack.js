@@ -83,8 +83,9 @@ function makeEQ(){
   };
   const setEnabled=(b,on)=>{ b.enabled=on; applyBand(b); };
   const cycleMode=b=>{ b.mode=b.modes[(b.modes.indexOf(b.mode)+1)%b.modes.length]; applyBand(b); };
-  // shelf: no Q · hp/lp: no gain · bell: both
-  const updateVis=b=>{ b.gc._wrap.style.display=isPass(b.mode)?'none':''; b.qc._wrap.style.display=b.mode==='shelf'?'none':''; };
+  // shelf: no Q · hp/lp: no gain · bell: both — dim+disable the N/A control (kept visible), like the modulator
+  const dimCtrl=(c,na)=>{ if(c._wrap){ c._wrap.style.opacity=na?0.4:1; if(c._input)c._input.disabled=na; } };
+  const updateVis=b=>{ dimCtrl(b.gc, isPass(b.mode)); dimCtrl(b.qc, b.mode==='shelf'); };
 
   const mkBand=(name,color,node,shelfType,modes,fr,frMin,frMax,frStep)=>{
     const b={name,color,node,enabled:true,shelfType,modes,mode:modes[0],freq:fr,gain:0,q:1};
@@ -404,7 +405,9 @@ function makeReverb(){
   };
   let secs=2.2, decay=3, bld=30, dif=70, damp=0;   // bld chosen so the default onset matches the prior reverb; HF damp off
   genIR(secs,decay,bld,dif,damp);
-  const setMix=v=>{ wet.gain.value=v/100; dry.gain.value=1-v/100; };
+  // equal-power crossfade: the wet tail is decorrelated from dry, so power adds as √(a²+b²) — a linear
+  // blend would drop the level (≈−3 dB mid-mix). sin/cos keeps perceived level ~constant.
+  const setMix=v=>{ const x=v/100*Math.PI/2; wet.gain.value=Math.sin(x); dry.gain.value=Math.cos(x); };
   setMix(28);
   // named controls so presets can drive them
   const cDec=ctrl('Decay',0.2,6,.1,secs, f.s, v=>{secs=v;}, v=>genIR(secs,decay,bld,dif,damp));
@@ -818,11 +821,13 @@ function makeImager(){
   const input=ctx.createGain(), output=ctx.createGain();
   const split=ctx.createChannelSplitter(2), merge=ctx.createChannelMerger(2);
   input.connect(split);
+  const polL=ctx.createGain(), polR=ctx.createGain();        // per-channel polarity (±1)
+  split.connect(polL,0); split.connect(polR,1);
   const mid=ctx.createGain(); mid.gain.value=0.5;            // M = 0.5(L+R)
-  split.connect(mid,0); split.connect(mid,1);
+  polL.connect(mid); polR.connect(mid);
   const sideInv=ctx.createGain(); sideInv.gain.value=-1;     // -R
   const side=ctx.createGain(); side.gain.value=0.5;          // S = 0.5(L-R)
-  split.connect(side,0); split.connect(sideInv,1); sideInv.connect(side);
+  polL.connect(side); polR.connect(sideInv); sideInv.connect(side);
   const sideW=ctx.createGain(); sideW.gain.value=1;          // width-scaled side
   const sideHP=ctx.createBiquadFilter(); sideHP.type='highpass'; sideHP.frequency.value=20; sideHP.Q.value=0.7;  // bass-mono: remove side below cutoff
   side.connect(sideHP); sideHP.connect(sideW);
@@ -838,7 +843,7 @@ function makeImager(){
   merge.connect(post); post.connect(gL,0); post.connect(gR,1);
   const bL=new Float32Array(gL.fftSize), bR=new Float32Array(gR.fftSize);
 
-  let cv=null, corrCv=null, corr=0;
+  let cv=null, corrCv=null, corr=0, invL=false, invR=false;
   const fx={type:'imager', title:'Stereo Imager', input, output,
     controls:[
       ctrl('Width',0,200,1,100, f.pct, v=>sideW.gain.value=v/100),
@@ -851,7 +856,14 @@ function makeImager(){
       cv=document.createElement('canvas'); cv.width=260; cv.height=260; cv.style.maxWidth='260px'; left.appendChild(cv);
       corrCv=document.createElement('canvas'); corrCv.width=260; corrCv.height=34; corrCv.style.maxWidth='260px'; corrCv.style.marginTop='8px'; left.appendChild(corrCv);
       const right=document.createElement('div'); right.className='right';
-      const grid=document.createElement('div'); grid.className='grid';
+      const pbar=document.createElement('div'); pbar.className='eqbar';
+      const plbl=document.createElement('span'); plbl.className='lbl'; plbl.textContent='Polarity'; pbar.appendChild(plbl);
+      const mk=(label,fn,title)=>{ const b=document.createElement('button'); b.className='bandbtn'; b.textContent=label; b.title=title; b.onclick=()=>b.classList.toggle('on',fn()); return b; };
+      pbar.append(
+        mk('∅ L', ()=>{ invL=!invL; polL.gain.value=invL?-1:1; return invL; }, 'Invert left channel phase'),
+        mk('∅ R', ()=>{ invR=!invR; polR.gain.value=invR?-1:1; return invR; }, 'Invert right channel phase'));
+      right.appendChild(pbar);
+      const grid=document.createElement('div'); grid.className='grid'; grid.style.marginTop='10px';
       fx.controls.forEach(c=>grid.appendChild(buildControl(c)));
       right.appendChild(grid);
       const note=document.createElement('div'); note.className='small'; note.style.marginTop='12px'; note.style.lineHeight='1.6';
@@ -1006,11 +1018,13 @@ function makeMod(){
   const applyDepth=()=>{ const fm=depth/100*FMOD, pm=depth/100*PMOD, sf=1-2*(spread/100);   // R factor: +1 mono -> -1 anti-phase
     fGainL.gain.value=fm; fGainR.gain.value=fm*sf; pGainL.gain.value=pm; pGainR.gain.value=pm*sf; };
   const applyRate =()=>{ fLfo.frequency.value=rate; pLfo.frequency.value=rate; };
-  const applyFb   =()=>{ const g=fb/100*0.9; fbL.gain.value=g; fbR.gain.value=g; pFbL.gain.value=g; pFbR.gain.value=g; };
+  const applyFb   =()=>{ const g=(mode==='chorus'?0:fb/100*0.9); fbL.gain.value=g; fbR.gain.value=g; pFbL.gain.value=g; pFbR.gain.value=g; };  // chorus is feedback-free
   const applyMix  =()=>{ fWet.gain.value=mix/100; pWet.gain.value=mix/100; dry.gain.value=1-mix/100; };
   const applyManual=()=>{ if(mode==='phaser'){ const f0=pBaseHz(); apsL.forEach(a=>a.frequency.value=f0); apsR.forEach(a=>a.frequency.value=f0); }
     else { const b=fBaseSec(); dL.delayTime.value=b; dR.delayTime.value=b; } };
-  const setMode=m=>{ mode=m; const fl=(m!=='phaser'); fSel.gain.value=fl?1:0; pSel.gain.value=fl?0:1; applyManual(); };
+  const cFb=ctrl('Feedback',0,95,1,fb, f.pct, v=>{fb=v; applyFb();});
+  const updateModeUI=()=>{ if(cFb._wrap){ const na=mode==='chorus'; cFb._wrap.style.opacity=na?0.4:1; if(cFb._input)cFb._input.disabled=na; } };  // Feedback N/A in chorus
+  const setMode=m=>{ mode=m; const fl=(m!=='phaser'); fSel.gain.value=fl?1:0; pSel.gain.value=fl?0:1; applyManual(); applyFb(); updateModeUI(); };
   applyDepth(); applyRate(); applyFb(); applyMix(); applyManual();
 
   // viz phase integrator: mirrors the oscillators (the modulated AudioParam value can't be read back)
@@ -1021,7 +1035,7 @@ function makeMod(){
       ctrl('Depth',0,100,1,depth, f.pct, v=>{depth=v; applyDepth();}),
       ctrl('Manual',0,100,1,manual, f.pct, v=>{manual=v; applyManual();}),
       ctrl('Spread',0,100,1,spread, f.pct, v=>{spread=v; applyDepth();}),
-      ctrl('Feedback',0,95,1,fb, f.pct, v=>{fb=v; applyFb();}),
+      cFb,
       ctrl('Mix',0,100,1,mix, f.pct, v=>{mix=v; applyMix();}),
     ],
     buildBody(el){
@@ -1036,24 +1050,111 @@ function makeMod(){
       cv=document.createElement('canvas'); cv.width=600; cv.height=150; el.appendChild(cv);
       const grid=document.createElement('div'); grid.className='grid'; grid.style.marginTop='12px';
       fx.controls.forEach(c=>grid.appendChild(buildControl(c))); el.appendChild(grid);
+      updateModeUI();
     },
     frame(){
       const now=ctx.currentTime, dt=clamp(now-lastT,0,0.1); lastT=now;
       if(playing) phase+=2*Math.PI*rate*dt;
-      if(cv) drawMod(cv, mode, {lfo:Math.sin(phase), depth:depth/100, fb:fb/100*0.9, mix:mix/100,
+      if(cv) drawMod(cv, mode, {lfo:Math.sin(phase), depth:depth/100, fb:(mode==='chorus'?0:fb/100*0.9), mix:mix/100,
         fBase:fBaseSec(), fMod:FMOD, pBase:pBaseHz(), pMod:PMOD, stages:STAGES});
     }
   };
   return fx;
 }
 
+// LUFS loudness meter (ITU-R BS.1770 / EBU R128 — approximate), all native: K-weighting via two
+// biquads, per-channel mean-square from analysers, momentary (400 ms) + short-term (3 s) windows +
+// gated integrated. Pass-through (meter only). Short-term history scrolls right→left.
+function makeLoudness(){
+  const input=ctx.createGain(), output=ctx.createGain();
+  input.connect(output);                                                                           // pass-through
+  const hp=ctx.createBiquadFilter(); hp.type='highpass'; hp.frequency.value=38; hp.Q.value=0.5;    // RLB high-pass
+  const hs=ctx.createBiquadFilter(); hs.type='highshelf'; hs.frequency.value=1500; hs.gain.value=4;// K-weighting high-shelf
+  input.connect(hp); hp.connect(hs);
+  const ksplit=ctx.createChannelSplitter(2); hs.connect(ksplit);
+  const anL=ctx.createAnalyser(), anR=ctx.createAnalyser(); anL.fftSize=anR.fftSize=1024;
+  ksplit.connect(anL,0); ksplit.connect(anR,1);
+  const bL=new Float32Array(anL.fftSize), bR=new Float32Array(anR.fftSize);
+
+  const OFF=-0.691;                                                                                // BS.1770 calibration offset
+  const lufs=p=> p>1e-12 ? OFF+10*Math.log10(p) : -70;
+  let blocks=[], gate=[], histM=[], histS=[], histI=[], integ=-70, lastG=0, lastH=0, target=-14;
+  const histOn={M:false, S:true, I:false};   // which readouts to plot in the history (multi-select)
+  const recompInteg=()=>{                                                                          // two-pass gating
+    const pAbs=Math.pow(10,(-70-OFF)/10);                                                          // -70 LUFS absolute gate (power)
+    let s=0,c=0; for(const p of gate){ if(p>pAbs){s+=p;c++;} }
+    if(!c){ integ=-70; return; }
+    const pRel=(s/c)*0.1;                                                                          // relative gate = ungated mean − 10 LU
+    let s2=0,c2=0; for(const p of gate){ if(p>pAbs && p>=pRel){s2+=p;c2++;} }
+    integ = c2? OFF+10*Math.log10(s2/c2) : -70;
+  };
+  let cv=null;
+  const fx={type:'lufs', title:'Loudness (LUFS)', input, output,
+    controls:[ ctrl('Target',-31,-9,1,-14, v=>v+' LUFS', v=>{target=v;}) ],
+    buildBody(el){
+      const bar=document.createElement('div'); bar.className='eqbar';
+      const lbl=document.createElement('span'); lbl.className='lbl'; lbl.textContent='Loudness'; bar.appendChild(lbl);
+      const hlbl=document.createElement('span'); hlbl.className='lbl'; hlbl.style.marginLeft='8px'; hlbl.textContent='History'; bar.appendChild(hlbl);
+      [['M','Momentary'],['S','Short-term'],['I','Integrated']].forEach(([k,t])=>{ const b=document.createElement('button'); b.className='bandbtn'+(histOn[k]?' on':''); b.textContent=k; b.title='Show '+t+' in the history';
+        b.onclick=()=>{ histOn[k]=!histOn[k]; b.classList.toggle('on',histOn[k]); if(!playing)drawAll(); }; bar.appendChild(b); });
+      const sp=document.createElement('span'); sp.style.flex='1'; bar.appendChild(sp);
+      const rst=document.createElement('button'); rst.className='bandbtn'; rst.textContent='Reset'; rst.title='Restart integrated measurement & history';
+      rst.onclick=()=>{ gate=[]; histM=[]; histS=[]; histI=[]; integ=-70; if(!playing)drawAll(); };
+      bar.append(rst); el.appendChild(bar);
+      cv=document.createElement('canvas'); cv.width=600; cv.height=200; el.appendChild(cv);
+      const grid=document.createElement('div'); grid.className='grid'; grid.style.marginTop='12px';
+      fx.controls.forEach(c=>grid.appendChild(buildControl(c))); el.appendChild(grid);
+    },
+    frame(){
+      if(!cv) return;
+      const now=ctx.currentTime;
+      if(playing){
+        anL.getFloatTimeDomainData(bL); anR.getFloatTimeDomainData(bR);
+        let sL=0,sR=0; for(let i=0;i<bL.length;i++){ sL+=bL[i]*bL[i]; sR+=bR[i]*bR[i]; }
+        blocks.push({t:now, p:sL/bL.length + sR/bR.length});                                       // L+R K-weighted power
+        while(blocks.length && blocks[0].t < now-3) blocks.shift();
+      }
+      let sM=0,nM=0,sS=0,nS=0;
+      for(const b of blocks){ if(b.t>=now-0.4){sM+=b.p;nM++;} sS+=b.p; nS++; }
+      const M=nM?lufs(sM/nM):-70, S=nS?lufs(sS/nS):-70;
+      if(playing && now-lastG>=0.1){ lastG=now; if(nM){ gate.push(sM/nM); if(gate.length>36000) gate.shift(); } recompInteg(); }
+      if(playing && now-lastH>=0.1){ lastH=now; histM.push(M); histS.push(S); histI.push(integ);
+        if(histM.length>600){ histM.shift(); histS.shift(); histI.shift(); } }
+      const series=[]; if(histOn.M)series.push({d:histM,c:'#8a96a6'}); if(histOn.S)series.push({d:histS,c:'#4fc3f7'}); if(histOn.I)series.push({d:histI,c:'#ffb74d'});
+      drawLufs(cv, series, M, S, integ, target);
+    }
+  };
+  return fx;
+}
+function drawLufs(cv, series, M, S, I, target){
+  const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
+  const top=0, bot=-40, yOf=db=>clamp((top-db)/(top-bot)*h,0,h);
+  g.strokeStyle='#1c232d'; g.fillStyle='#5b6675'; g.font='9px system-ui'; g.lineWidth=1;
+  for(let d=0;d>=-40;d-=6){ const y=yOf(d); g.beginPath();g.moveTo(0,y);g.lineTo(w,y);g.stroke(); g.fillText(d+'',3,y-1); }
+  const ty=yOf(target);                                                                            // target reference line
+  g.strokeStyle='rgba(102,187,106,.5)'; g.setLineDash([5,4]); g.beginPath(); g.moveTo(0,ty); g.lineTo(w,ty); g.stroke(); g.setLineDash([]);
+  g.fillStyle='rgba(102,187,106,.85)'; g.fillText(target+' LUFS target', w-96, ty-3);
+  for(const s of series){ const d=s.d, n=d.length; if(n<2) continue;                                // scrolling history line(s), newest at right
+    g.strokeStyle=s.c; g.lineWidth=1.6; g.beginPath();
+    for(let i=0;i<n;i++){ const x=w-(n-1-i), y=yOf(d[i]); i?g.lineTo(x,y):g.moveTo(x,y); }
+    g.stroke();
+    if(series.length===1){ g.lineTo(w,h); g.lineTo(w-(n-1),h); g.closePath(); g.globalAlpha=0.13; g.fillStyle=s.c; g.fill(); g.globalAlpha=1; }
+  }
+  const fmt=v=> (v<=-70||!isFinite(v))? '−∞' : v.toFixed(1);
+  g.font='bold 13px system-ui';
+  g.fillStyle='#8a96a6'; g.fillText('M '+fmt(M), 8, 16);
+  g.fillStyle='#4fc3f7'; g.fillText('S '+fmt(S), 78, 16);
+  g.fillStyle='#ffb74d'; g.fillText('I '+fmt(I), 158, 16);
+  g.font='9px system-ui'; g.fillStyle='#5b6675'; g.fillText('LUFS', 232, 12);
+}
+
 const FACTORY={eq:makeEQ, geq:()=>makeGEQ(GEQ10,1.4,'Graphic EQ · 10','geq'), geq31:()=>makeGEQ(GEQ31,4.3,'Graphic EQ · 31','geq31'),
   comp:makeComp, gate:makeGate, expander:makeExpander, deess:makeDeess, saturator:makeSaturator, delay:makeDelay, mod:makeMod, reverb:makeReverb,
-  imager:makeImager, limiter:makeLimiter, rta:makeRTA, spectro:makeSpectro, util:makeUtil};
+  imager:makeImager, limiter:makeLimiter, rta:makeRTA, spectro:makeSpectro, lufs:makeLoudness, util:makeUtil};
 const PALETTE_GROUPS=[
-  ['EQ & Dynamics',      [['eq','EQ'],['geq','GEQ 10'],['geq31','GEQ 31'],['comp','Comp'],['gate','Gate'],['expander','Expander'],['deess','De-esser'],['limiter','Limiter']]],
-  ['Effects',            [['saturator','Drive'],['delay','Delay'],['mod','Mod'],['reverb','Reverb']]],
-  ['Analysis & Utility', [['rta','RTA'],['spectro','Spectrogram'],['imager','Imager'],['util','Gain / Pan']]],
+  ['EQ & Dynamics',      [['eq','Parametric EQ'],['geq','Graphic EQ 10'],['geq31','Graphic EQ 31'],['comp','Compressor'],['gate','Noise Gate'],['expander','Expander'],['deess','De-esser'],['limiter','Limiter']]],
+  ['Effects',            [['saturator','Saturator'],['delay','Delay'],['mod','Modulation'],['reverb','Reverb']]],
+  ['Analysis & Utility', [['rta','Analyzer (RTA)'],['spectro','Spectrogram'],['lufs','Loudness (LUFS)'],['imager','Stereo Imager'],['util','Gain / Pan']]],
 ];
 const PALETTE=PALETTE_GROUPS.flatMap(([,items])=>items);   // flat list for the per-type / total limit checks
 
@@ -1549,14 +1650,27 @@ function drawMod(cv,mode,p){
     }
     return 20*log10(Math.sqrt(Hr*Hr+Hi*Hi)+1e-6);
   };
-  const N=340, color=flanger?'#4fc3f7':'#b388ff';
-  g.fillStyle=flanger?'rgba(79,195,247,0.13)':'rgba(179,136,255,0.15)';
-  g.beginPath(); g.moveTo(0,h);
-  for(let i=0;i<N;i++){ const fr=fmin*Math.pow(fmax/fmin,i/(N-1)); g.lineTo(xOf(fr),yOf(magdb(fr))); }
-  g.lineTo(w,h); g.closePath(); g.fill();
-  g.strokeStyle=color; g.lineWidth=1.8; g.beginPath();
-  for(let i=0;i<N;i++){ const fr=fmin*Math.pow(fmax/fmin,i/(N-1)), x=xOf(fr), y=yOf(magdb(fr)); i?g.lineTo(x,y):g.moveTo(x,y); }
-  g.stroke();
+  // one response line, no fill. each column is a mean magnitude (stable -> no aliasing/flicker), and as
+  // the teeth stop resolving (< a few px/period) they fade into the comb's flat average instead of
+  // bunching up. the line also tapers thinner toward HF.
+  const color=flanger?'#4fc3f7':'#b388ff';
+  const ys=new Float32Array(w+1);
+  if(flanger){
+    const D=p.fBase+p.lfo*p.depth*p.fMod, lnr=Math.log(fmax/fmin);
+    const combLin=th=>{ const c=Math.cos(th), s=Math.sin(th), dr=1-p.fb*c, di=p.fb*s, dd=dr*dr+di*di;
+      const hr=(c*dr-s*di)/dd, hi=(-s*dr-c*di)/dd, Hr=dryg+wet*hr, Hi=wet*hi; return Math.sqrt(Hr*Hr+Hi*Hi); };
+    let gSum=0; for(let s=0;s<256;s++) gSum+=combLin(6.2831853*s/256); const gMean=gSum/256;   // flat average over a full period
+    for(let x=0;x<=w;x++){ const fr=fmin*Math.pow(fmax/fmin,x/w), fr1=fmin*Math.pow(fmax/fmin,Math.min(1,(x+1)/w));
+      let sum=0; for(let s=0;s<8;s++) sum+=combLin(2*Math.PI*fr*Math.pow(fr1/fr,s/7)*D); const pm=sum/8;
+      const a=clamp((w/(D*fr*lnr)-1)/3,0,1);   // px-per-period -> 0 (unresolved: use flat avg) .. 1 (resolved: trace teeth)
+      ys[x]=yOf(20*log10(a*pm+(1-a)*gMean+1e-9)); }
+  } else {
+    for(let x=0;x<=w;x++){ const fr0=fmin*Math.pow(fmax/fmin,x/w), fr1=fmin*Math.pow(fmax/fmin,Math.min(1,(x+1)/w));
+      let sum=0; for(let s=0;s<8;s++) sum+=Math.pow(10, magdb(fr0*Math.pow(fr1/fr0,s/7))/20); ys[x]=yOf(20*log10(sum/8+1e-9)); }
+  }
+  g.strokeStyle=color; g.lineCap='round'; g.lineJoin='round';
+  for(let x=1;x<=w;x++){ g.lineWidth=2.0-1.55*(x/w);   // ~2 px at low freq tapering to ~0.45 px at HF
+    g.beginPath(); g.moveTo(x-1,ys[x-1]); g.lineTo(x,ys[x]); g.stroke(); }
 }
 
 // ============================================================ RTA: live log-frequency spectrum + decaying peak-hold + cursor
