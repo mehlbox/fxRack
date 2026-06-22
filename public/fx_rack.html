@@ -74,6 +74,10 @@
     </div>
   </div>
 </div>
-<script src="fx_rack.js"></script>
+<!-- load order matters: each script shares the global scope and builds on the previous -->
+<script src="core.js"></script>
+<script src="effects.js"></script>
+<script src="visualizers.js"></script>
+<script src="app.js"></script>
 </body>
 </html>

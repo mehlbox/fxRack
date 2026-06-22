@@ -1,0 +1,185 @@
+"use strict";
+
+const FACTORY={eq:makeEQ, geq:()=>makeGEQ(GEQ10,1.4,'Graphic EQ · 10','geq'), geq31:()=>makeGEQ(GEQ31,4.3,'Graphic EQ · 31','geq31'),
+  comp:makeComp, gate:makeGate, expander:makeExpander, deess:makeDeess, saturator:makeSaturator, delay:makeDelay, mod:makeMod, reverb:makeReverb,
+  imager:makeImager, limiter:makeLimiter, rta:makeRTA, spectro:makeSpectro, lufs:makeLoudness, util:makeUtil};
+const PALETTE_GROUPS=[
+  ['EQ & Dynamics',      [['eq','Parametric EQ'],['geq','Graphic EQ 10'],['geq31','Graphic EQ 31'],['comp','Compressor'],['gate','Noise Gate'],['expander','Expander'],['deess','De-esser'],['limiter','Limiter']]],
+  ['Effects',            [['saturator','Saturator'],['delay','Delay'],['mod','Modulation'],['reverb','Reverb']]],
+  ['Analysis & Utility', [['rta','Analyzer (RTA)'],['spectro','Spectrogram'],['lufs','Loudness (LUFS)'],['imager','Stereo Imager'],['util','Gain / Pan']]],
+];
+const PALETTE=PALETTE_GROUPS.flatMap(([,items])=>items);   // flat list for the per-type / total limit checks
+
+// ============================================================ chain management
+const MAX_TOTAL=10;     // most effects allowed in the whole chain
+const MAX_PER_TYPE=3;   // most copies of any single effect type
+const typeCount=type=>effects.reduce((n,e)=>n+(e.type===type?1:0),0);
+const canAdd=type=>effects.length<MAX_TOTAL && typeCount(type)<MAX_PER_TYPE;
+function addEffect(type){
+  ensureCtx();
+  if(!canAdd(type)) return;          // enforce per-type (3) and total (10) caps
+  const fx=FACTORY[type]();
+  fx.id=nextId++; fx.bypass=false;
+  fx.controls.forEach(c=>c.apply(c.value));   // initialise node values
+  effects.push(fx);
+  renderChain(); rebuild();
+}
+function removeEffect(id){ const i=effects.findIndex(e=>e.id===id); if(i<0)return; effects.splice(i,1); renderChain(); rebuild(); }
+function moveEffect(id,dir){ const i=effects.findIndex(e=>e.id===id); const j=i+dir;
+  if(j<0||j>=effects.length)return; [effects[i],effects[j]]=[effects[j],effects[i]]; renderChain(); rebuild(); }
+function toggleBypass(id){ const e=effects.find(x=>x.id===id); if(e){e.bypass=!e.bypass; renderChain(); rebuild();} }
+
+function renderChain(){
+  updatePalette();                   // grey out palette buttons that are at their limit
+  const root=$('chain'); root.innerHTML='';
+  if(!effects.length){ const d=document.createElement('div'); d.className='empty';
+    d.textContent='Chain is empty — add effects below. Signal passes straight through to the master.'; root.appendChild(d); return; }
+  effects.forEach((e,i)=>{
+    if(i>0){ const a=document.createElement('div'); a.className='arrow'; a.textContent='▼'; root.appendChild(a); }
+    root.appendChild(buildCard(e,i));
+  });
+  if(ctx&&!playing) drawAll();
+}
+
+function buildCard(e,i){
+  const card=document.createElement('div'); card.className='card'+(e.bypass?' bypassed':'');
+  const head=document.createElement('div'); head.className='chead';
+  head.innerHTML=`<span class="num">${i+1}</span><span class="title"><b>▮</b> ${e.title}</span><span class="sp"></span>`;
+  const mk=(txt,cls,fn,title)=>{ const b=document.createElement('button'); b.className='icon '+(cls||''); b.innerHTML=txt; if(title)b.title=title; b.onclick=fn; return b; };
+  const byp=mk(ICON.power,'byp'+(e.bypass?' on':''),()=>toggleBypass(e.id),'Bypass'); byp.classList.add('byp');
+  head.append(byp,
+    mk('↑',null,()=>moveEffect(e.id,-1),'Move up'),
+    mk('↓',null,()=>moveEffect(e.id, 1),'Move down'),
+    mk('✕',null,()=>removeEffect(e.id),'Remove'));
+  card.appendChild(head);
+
+  const body=document.createElement('div'); body.className='body';
+  if(e.buildBody){ e.buildBody(body); }
+  else {
+    const grid=document.createElement('div'); grid.className='grid';
+    e.controls.forEach(c=>grid.appendChild(buildControl(c)));
+    body.appendChild(grid);
+    if(e.mount) e.mount(body);
+  }
+  card.appendChild(body);
+  return card;
+}
+
+// ============================================================ transport
+function startSource(off){
+  source=ctx.createBufferSource(); source.buffer=buffer; source.loop=$('loop').checked;
+  source.connect(inputBus);
+  source.onended=()=>{ if(playing && !source.loop) stop(); };
+  source.start(0, off); startCtxTime=ctx.currentTime; startOffset=off;
+}
+function play(){ if(!buffer) return; ensureCtx(); if(ctx.state==='suspended')ctx.resume(); if(playing)return;
+  rebuild(); startSource(startOffset % buffer.duration); playing=true; setPlayBtn(true); tick(); }
+function pause(){ if(!playing)return; startOffset=pos(); source.onended=null; source.stop(); source=null; playing=false; setPlayBtn(false); }
+function stop(){ if(source){source.onended=null; try{source.stop();}catch(_){} source=null;} playing=false; startOffset=0;
+  setPlayBtn(false); updateSeek(0); cancelAnimationFrame(rafId); drawAll(); }
+function pos(){ if(!buffer)return 0; if(!playing)return startOffset; let p=startOffset+(ctx.currentTime-startCtxTime);
+  if(source&&source.loop)p%=buffer.duration; return Math.min(p,buffer.duration); }
+
+let seeking=false;
+function updateSeek(t){ if(!buffer)return; if(!seeking)$('seek').value=Math.round(t/buffer.duration*1000)||0;
+  $('time').textContent=fmtT(t)+' / '+fmtT(buffer.duration); }
+
+// ============================================================ render loop
+function tick(){ if(playing&&!seeking)updateSeek(pos()); drawAll(); rafId=requestAnimationFrame(tick); }
+function drawAll(){ drawSpec(); drawMeters(); effects.forEach(e=>e.frame&&e.frame()); }
+
+const specBuf=new Float32Array(2048);   // eqRtaBuf / compBuf live in core.js (shared across effects + visualizers)
+function drawSpec(){
+  const cv=$('spec'), g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
+  const fs=ctx?ctx.sampleRate:48000, fmin=20, fmax=fs/2;
+  const xOf=fr=>log10(fr/fmin)/log10(fmax/fmin)*w;
+  g.strokeStyle='#1c232d'; g.fillStyle='#5b6675'; g.font='9px system-ui'; g.lineWidth=1;
+  [100,1000,10000].forEach(fr=>{ if(fr>fmax)return; const x=xOf(fr); g.beginPath();g.moveTo(x,0);g.lineTo(x,h-11);g.stroke();
+    g.fillText(fr>=1000?(fr/1000)+'k':fr,x+2,h-2); });
+  if(!ctx||!playing)return;
+  specAnalyser.getFloatFrequencyData(specBuf);
+  g.strokeStyle='#4fc3f7'; g.lineWidth=1.4; g.beginPath(); let started=false;
+  const bins=specAnalyser.frequencyBinCount;
+  for(let i=1;i<bins;i++){ const fr=i*fs/specAnalyser.fftSize; if(fr<fmin||fr>fmax)continue;
+    const x=xOf(fr), y=h-((specBuf[i]+100)/100)*h; started?g.lineTo(x,y):(g.moveTo(x,y),started=true); }
+  g.stroke();
+}
+
+const mBuf=new Float32Array(1024); let pkL=0,pkR=0;
+function drawMeters(){
+  if(!ctx)return;
+  const read=an=>{ an.getFloatTimeDomainData(mBuf); let p=0; for(let i=0;i<mBuf.length;i++){const a=Math.abs(mBuf[i]); if(a>p)p=a;} return p; };
+  const L=playing?read(anL):0, R=playing?read(anR):0;
+  pkL=Math.max(L,pkL*0.92); pkR=Math.max(R,pkR*0.92);
+  const map=p=>{ const db=20*log10(p+1e-9); return {w:clamp((db+60)/60*100,0,100), db}; };
+  const a=map(pkL), b=map(pkR);
+  $('mL').style.width=a.w+'%'; $('mR').style.width=b.w+'%';
+  $('dbL').textContent=a.db<-59?'-∞':a.db.toFixed(1);
+  $('dbR').textContent=b.db<-59?'-∞':b.db.toFixed(1);
+}
+
+// ============================================================ file load
+async function loadFile(file){
+  ensureCtx();
+  const fi=$('fileinfo'); fi.style.display='block'; fi.innerHTML='Decoding <span class="filename">'+esc(file.name)+'</span> …';
+  try{
+    const buf=await ctx.decodeAudioData(await file.arrayBuffer());
+    if(playing)stop();
+    buffer=buf; startOffset=0;
+    fi.innerHTML='<span class="filename">'+esc(file.name)+'</span> · '+buf.numberOfChannels+' ch · '+buf.sampleRate.toLocaleString()+' Hz · '+fmtT(buf.duration);
+    ['play','stop','seek'].forEach(id=>$(id).disabled=false);
+    updateSeek(0); drawAll();
+  }catch(err){ fi.innerHTML='<span style="color:var(--bad)">Could not decode this file.</span> '+esc(String(err.message||err)); }
+}
+
+// ============================================================ helpers + wiring
+function fmtT(s){ s=Math.max(0,s|0); return Math.floor(s/60)+':'+String(s%60).padStart(2,'0'); }
+function esc(s){ return s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+// palette
+const paletteBtns={};
+PALETTE_GROUPS.forEach(([cat,items])=>{
+  const grp=document.createElement('div'); grp.className='palgroup';
+  const h=document.createElement('div'); h.className='palcat'; h.textContent=cat; grp.appendChild(h);
+  const rowEl=document.createElement('div'); rowEl.className='palrow';
+  items.forEach(([t,label])=>{ const b=document.createElement('button'); b.innerHTML='<b>+</b>'+label; b.onclick=()=>addEffect(t); rowEl.appendChild(b); paletteBtns[t]=b; });
+  grp.appendChild(rowEl); $('palette').appendChild(grp);
+});
+// disable an effect's palette button once its per-type limit (3) or the total chain limit (10) is hit
+function updatePalette(){
+  const full=effects.length>=MAX_TOTAL;
+  PALETTE.forEach(([t])=>{ const b=paletteBtns[t]; if(!b)return;
+    const atType=typeCount(t)>=MAX_PER_TYPE; b.disabled=full||atType;
+    b.title=atType?('Limit reached — max '+MAX_PER_TYPE+' of this effect')
+                  :(full?('Chain is full — max '+MAX_TOTAL+' effects'):''); });
+}
+$('clear').onclick=()=>{ effects.length=0; renderChain(); rebuild(); };
+
+// file
+$('drop').onclick=()=>$('file').click();
+$('file').onchange=()=>{ if($('file').files[0])loadFile($('file').files[0]); };
+['dragenter','dragover'].forEach(ev=>$('drop').addEventListener(ev,e=>{e.preventDefault();$('drop').classList.add('hot');}));
+['dragleave','drop'].forEach(ev=>$('drop').addEventListener(ev,e=>{e.preventDefault();$('drop').classList.remove('hot');}));
+$('drop').addEventListener('drop',e=>{ const f=e.dataTransfer.files[0]; if(f)loadFile(f); });
+
+// transport
+$('play').onclick=()=>playing?pause():play();
+$('stop').onclick=stop;
+$('loop').onchange=()=>{ if(source)source.loop=$('loop').checked; };
+$('seek').addEventListener('input',()=>seeking=true);
+$('seek').addEventListener('change',()=>{ if(!buffer){seeking=false;return;} startOffset=$('seek').value/1000*buffer.duration;
+  if(playing){pause();play();} else updateSeek(startOffset); seeking=false; });
+
+// master
+$('mg').oninput=()=>{ const v=+$('mg').value; $('mgVal').textContent=f.db(v); if(ctx)setMasterGain(v); };
+
+// keys
+addEventListener('keydown',e=>{ if(e.target.tagName==='INPUT'&&e.target.type!=='range')return;
+  if(e.code==='Space'){e.preventDefault(); if(buffer)playing?pause():play();}
+  else if(e.key==='l'||e.key==='L'){ $('loop').checked=!$('loop').checked; $('loop').onchange(); } });
+
+// boot: a sensible starting chain
+ensureCtx();
+setPlayBtn(false);            // swap the static ▶ glyph for the SVG icon
+addEffect('eq'); addEffect('comp'); addEffect('limiter');
+drawAll();
