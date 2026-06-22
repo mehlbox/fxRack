@@ -235,6 +235,94 @@ $('bypass_chain').onclick=()=>{
   renderChain();
 };
 
+// ============================================================ shareable settings (all in the URL hash)
+// The whole rack — precision mode, master gain, every effect's type/bypass/slider values plus the bits
+// that aren't sliders (e.serialize(): EQ band shapes, Gain/Pan & imager polarity, saturator/mod mode) —
+// is packed into the URL hash. No server: captureState() -> JSON -> native deflate (CompressionStream)
+// -> base64url. Opening such a link rebuilds the chain on boot (loadFromHash). The hash never reaches a
+// server, so it works on any static host and stays out of logs.
+const r3=v=>Math.round(v*1000)/1000;   // trim float noise so the JSON (and the link) stays compact
+function captureState(){
+  return { v:1, w:workletMode?1:0, m:r3(+$('mg').value),
+    fx:effects.map(e=>{
+      const o={ t:e.type, b:e.bypass?1:0, c:e.controls.map(c=>r3(c.value)) };   // controls by index (layout is fixed per type+mode)
+      if(e.serialize){ const s=e.serialize(); if(s) o.s=s; }
+      return o;
+    }) };
+}
+function b64urlEnc(bytes){ let s=''; for(let i=0;i<bytes.length;i++) s+=String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''); }
+function b64urlDec(str){ str=str.replace(/-/g,'+').replace(/_/g,'/'); const bin=atob(str);
+  const b=new Uint8Array(bin.length); for(let i=0;i<bin.length;i++) b[i]=bin.charCodeAt(i); return b; }
+async function deflateStr(str){ const cs=new CompressionStream('deflate-raw');
+  const buf=await new Response(new Blob([str]).stream().pipeThrough(cs)).arrayBuffer(); return new Uint8Array(buf); }
+async function inflateBytes(bytes){ const ds=new DecompressionStream('deflate-raw');
+  return await new Response(new Blob([bytes]).stream().pipeThrough(ds)).text(); }
+// first char is the scheme: 'A' = deflate-raw, 'B' = uncompressed (fallback when CompressionStream is missing)
+async function encodeState(st){ const json=JSON.stringify(st);
+  if(typeof CompressionStream==='function'){ try{ return 'A'+b64urlEnc(await deflateStr(json)); }catch(_){} }
+  return 'B'+b64urlEnc(new TextEncoder().encode(json)); }
+async function decodeState(payload){ if(!payload) return null; const scheme=payload[0], bytes=b64urlDec(payload.slice(1));
+  const json = scheme==='A' ? await inflateBytes(bytes) : scheme==='B' ? new TextDecoder().decode(bytes) : null;
+  return json==null ? null : JSON.parse(json); }
+
+// rebuild the entire chain from a decoded state object (replaces whatever is loaded)
+async function applyState(st){
+  if(!st || !Array.isArray(st.fx)) return false;
+  // precision mode first: it decides each effect's control layout, so the index-based restore lines up
+  let wantWk=!!st.w; if(wantWk) wantWk=await ensureWorklet();
+  workletMode=wantWk; if($('wkmode')) $('wkmode').checked=workletMode;
+  const lab=$('wklab'); if(lab) lab.innerHTML='Precision <b>'+(workletMode?'on':'off')+'</b>';
+  if(Number.isFinite(st.m)){ const mv=clamp(st.m,-36,12); $('mg').value=mv; $('mgVal').textContent=f.db(mv); setMasterGain(mv); }
+  // wipe the current chain (orphan each effect's wrapper graph)
+  effects.splice(0).forEach(e=>{ try{ e.chainInput.disconnect(); e.chainOutput.disconnect(); }catch(_){} });
+  st.fx.forEach(d=>{
+    if(!FACTORY[d.t] || !canAdd(d.t)) return;     // skip unknown types / respect the per-type & total caps
+    const fx=FACTORY[d.t](); fx.id=nextId++; fx.bypass=false;
+    if(Array.isArray(d.c)) fx.controls.forEach((c,i)=>{ const v=d.c[i]; if(Number.isFinite(v)) c.value=clamp(v,c.min,c.max); });
+    fx.controls.forEach(c=>c.apply(c.value));
+    fx.controls.forEach(c=>{ if(c.commit) c.commit(c.value); });   // e.g. reverb regenerates its IR
+    if(fx.restore){ try{ fx.restore(d.s); }catch(_){} }            // non-slider state (band shapes, modes, polarity…)
+    initEffectRouting(fx);
+    if(d.b) setEffectBypass(fx,true,true);
+    effects.push(fx);
+  });
+  renderChain(); rebuild();
+  return true;
+}
+async function loadFromHash(){
+  const m=(location.hash||'').match(/[#&]s=([^&]+)/); if(!m) return false;
+  let ok=false;
+  try{ ok=await applyState(await decodeState(m[1])); }
+  catch(e){ console.warn('Could not load shared settings:',e); }
+  // settings are now baked into the rack — strip the long #s=… so the target tab's address bar stays clean.
+  // (replaceState doesn't fire hashchange, so this never re-enters the loader.)
+  if(ok){ try{ history.replaceState(null,'',location.href.replace(/#.*$/,'')); }catch(_){} }
+  return ok;
+}
+// opening a shared link in the same tab only changes the hash (no page reload), so apply it here too
+addEventListener('hashchange', ()=>{ loadFromHash(); });
+
+// "share settings" button — build the link, drop it in the address bar, copy to clipboard
+function fallbackCopy(text){ try{ const ta=document.createElement('textarea'); ta.value=text;
+  ta.style.position='fixed'; ta.style.opacity='0'; document.body.appendChild(ta); ta.focus(); ta.select();
+  const ok=document.execCommand('copy'); document.body.removeChild(ta); return ok; }catch(_){ return false; } }
+function copyText(text){ if(navigator.clipboard && navigator.clipboard.writeText)
+    return navigator.clipboard.writeText(text).then(()=>true,()=>fallbackCopy(text));
+  return Promise.resolve(fallbackCopy(text)); }
+const shareBtn=$('share_fx');
+if(shareBtn) shareBtn.onclick=async ()=>{
+  if(!shareBtn.dataset.orig) shareBtn.dataset.orig=shareBtn.textContent;
+  const orig=shareBtn.dataset.orig;
+  try{
+    const payload=await encodeState(captureState());
+    const url=location.href.replace(/#.*$/,'')+'#s='+payload;   // build the link WITHOUT touching this tab's address bar
+    if(await copyText(url)){ shareBtn.textContent='✓ link copied'; }
+    else { try{ prompt('Copy this shareable link:', url); }catch(_){} shareBtn.textContent='link ready — copy it'; }
+  }catch(e){ console.error('share failed',e); shareBtn.textContent='couldn’t build link'; }
+  setTimeout(()=>{ shareBtn.textContent=orig; }, 1900);
+};
+
 // Add-effect modal: close via ✕, backdrop click, or Escape
 $('addClose').onclick=closeAddModal;
 $('addModal').addEventListener('click',e=>{ if(e.target===$('addModal')) closeAddModal(); });
@@ -272,8 +360,12 @@ addEventListener('keydown',e=>{ if(e.target.tagName==='INPUT'&&e.target.type!=='
   if(e.code==='Space'){e.preventDefault(); if(buffer)playing?pause():play();}
   else if(e.key==='l'||e.key==='L'){ $('loop').checked=!$('loop').checked; $('loop').onchange(); } });
 
-// boot: a sensible starting chain
+// boot: restore a shared rack from the URL hash if present, otherwise a sensible starting chain
 ensureCtx();
 setPlayBtn(false);            // swap the static ▶ glyph for the SVG icon
-addEffect('eq'); addEffect('comp'); addEffect('limiter');
-drawAll();
+(async()=>{
+  let loaded=false;
+  try{ loaded=await loadFromHash(); }catch(_){}
+  if(!loaded){ addEffect('eq'); addEffect('comp'); addEffect('limiter'); }
+  drawAll();
+})();

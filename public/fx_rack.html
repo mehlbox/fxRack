@@ -32,8 +32,11 @@
       <div class="panel">
         <div class="row between" style="margin-bottom:12px">
           <p class="sub" style="margin:0">Signal chain · <span class="small" style="text-transform:none; letter-spacing:0">Audio Player → … → Master</span></p>
-          <button id="bypass_chain" class="icon">bypass all effects</button>
-          <button id="clear_chain" class="icon">remove all effects</button>
+          <div class="row" style="gap:8px">
+            <button id="share_fx" class="icon" title="Copy a link that recreates this exact rack">🔗 share settings</button>
+            <button id="bypass_chain" class="icon">bypass all effects</button>
+            <button id="clear_chain" class="icon">remove all effects</button>
+          </div>
         </div>
         <div id="chain"></div>
       </div>

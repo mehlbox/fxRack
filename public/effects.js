@@ -137,7 +137,13 @@ function makeEQ(){
       const orow=document.createElement('div'); orow.className='grid'; orow.style.marginTop='10px';
       orow.appendChild(buildControl(outTrim)); el.appendChild(orow);
     },
-    frame(){ if(cv) drawEQ(cv,bands,fx); }
+    frame(){ if(cv) drawEQ(cv,bands,fx); },
+    // band shape (shelf/bell/hp/lp) and on/off aren't slider controls, so carry them for share links
+    serialize:()=>({ bm:bands.map(b=>b.mode), be:bands.map(b=>b.enabled?1:0), rta:fx.rtaOn?1:0 }),
+    restore(o){ if(!o)return;
+      bands.forEach((b,i)=>{ if(o.bm && b.modes.includes(o.bm[i])) b.mode=o.bm[i];
+        if(o.be) b.enabled=!!o.be[i]; applyBand(b); });
+      if('rta' in o) fx.rtaOn=!!o.rta; }
   };
   return fx;
 }
@@ -515,7 +521,10 @@ function makeUtil(){
       el.appendChild(bar);
       const grid=document.createElement('div'); grid.className='grid'; grid.style.marginTop='12px';
       fx.controls.forEach(c=>grid.appendChild(buildControl(c))); el.appendChild(grid);
-    }
+    },
+    serialize:()=>({ inv:inv?1:0, mono:mono?1:0 }),
+    restore(o){ if(!o)return; inv=!!o.inv; mono=!!o.mono;
+      setParamSmooth(pol.gain,inv?-1:1); setParamSmooth(stereoG.gain,mono?0:1); setParamSmooth(monoG.gain,mono?1:0); }
   };
   return fx;
 }
@@ -935,10 +944,10 @@ function makeImager(){
       const right=document.createElement('div'); right.className='right';
       const pbar=document.createElement('div'); pbar.className='eqbar';
       const plbl=document.createElement('span'); plbl.className='lbl'; plbl.textContent='Polarity'; pbar.appendChild(plbl);
-      const mk=(label,fn,title)=>{ const b=document.createElement('button'); b.className='bandbtn'; b.textContent=label; b.title=title; b.onclick=()=>b.classList.toggle('on',fn()); return b; };
+      const mk=(label,on,fn,title)=>{ const b=document.createElement('button'); b.className='bandbtn'+(on?' on':''); b.textContent=label; b.title=title; b.onclick=()=>b.classList.toggle('on',fn()); return b; };
       pbar.append(
-        mk('∅ L', ()=>{ invL=!invL; setParamSmooth(polL.gain,invL?-1:1); return invL; }, 'Invert left channel phase'),
-        mk('∅ R', ()=>{ invR=!invR; setParamSmooth(polR.gain,invR?-1:1); return invR; }, 'Invert right channel phase'));
+        mk('∅ L', invL, ()=>{ invL=!invL; setParamSmooth(polL.gain,invL?-1:1); return invL; }, 'Invert left channel phase'),
+        mk('∅ R', invR, ()=>{ invR=!invR; setParamSmooth(polR.gain,invR?-1:1); return invR; }, 'Invert right channel phase'));
       right.appendChild(pbar);
       const grid=document.createElement('div'); grid.className='grid'; grid.style.marginTop='10px';
       fx.controls.forEach(c=>grid.appendChild(buildControl(c)));
@@ -955,7 +964,10 @@ function makeImager(){
       const c=(sLL>1e-7&&sRR>1e-7)? sLR/Math.sqrt(sLL*sRR):0;
       corr += ((playing?c:0)-corr)*0.2;          // smooth the needle
       drawGonio(cv,bL,bR,playing); drawCorr(corrCv,corr);
-    }
+    },
+    serialize:()=>({ il:invL?1:0, ir:invR?1:0 }),
+    restore(o){ if(!o)return; invL=!!o.il; invR=!!o.ir;
+      setParamSmooth(polL.gain,invL?-1:1); setParamSmooth(polR.gain,invR?-1:1); }
   };
   return fx;
 }
@@ -1055,7 +1067,9 @@ function makeSaturator(){
       let pk=0; if(playing){ inTap.getFloatTimeDomainData(inBuf); for(let i=0;i<inBuf.length;i++){const a=Math.abs(inBuf[i]); if(a>pk)pk=a;} }
       if(cv) drawSaturator(cv,curve,pk,autoDb);
       if(hcv) drawHarmonics(hcv,harm,harmBuf);
-    }
+    },
+    serialize:()=>({ mode }),
+    restore(o){ if(o && ['soft','hard','fold'].includes(o.mode)){ mode=o.mode; buildCurve(); } }
   };
   return fx;
 }
@@ -1145,7 +1159,9 @@ function makeMod(){
       if(playing) phase+=2*Math.PI*rate*dt;
       if(cv) drawMod(cv, mode, {lfo:Math.sin(phase), depth:depth/100, fb:(mode==='chorus'?0:fb/100*0.9), mix:mix/100,
         fBase:fBaseSec(), fMod:FMOD, pBase:pBaseHz(), pMod:PMOD, stages:STAGES});
-    }
+    },
+    serialize:()=>({ mode }),
+    restore(o){ if(o && ['flanger','chorus','phaser'].includes(o.mode)) setMode(o.mode); }
   };
   return fx;
 }
