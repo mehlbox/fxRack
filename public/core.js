@@ -15,6 +15,7 @@ function setPlayBtn(isPlaying){ $('play').innerHTML=(isPlaying?ICON.pause:ICON.p
 
 // ============================================================ audio core
 let ctx=null, buffer=null, source=null, playing=false;
+let active=false;   // render loop animating — playing, or effects still loaded so analyzers (spectrogram, etc.) keep scrolling
 let inputBus, masterGain, outBus, specAnalyser, splitter, anL, anR;
 let startCtxTime=0, startOffset=0, rafId=0;
 const effects=[];           // ordered chain

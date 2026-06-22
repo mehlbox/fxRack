@@ -575,8 +575,8 @@ function makeSpectro(){
   const bins=an.frequencyBinCount, buf=new Uint8Array(bins);
   const heat=v=>{ const t=v/255, k=Math.min(1,t*3);   // jet-ish colormap, fades to black at the bottom
     return [ clamp(1.5-Math.abs(4*t-3),0,1)*k*255, clamp(1.5-Math.abs(4*t-2),0,1)*k*255, clamp(1.5-Math.abs(4*t-1),0,1)*k*255 ]; };
-  let cv=null, c2=null, W=0, H=0, row=null, frameDiv=0;
-  const SCROLL_EVERY=3;   // advance one row every Nth animation frame (slower scroll)
+  let cv=null, c2=null, W=0, H=0, row=null, lastRow=0;
+  const ROW_INTERVAL=0.05;   // advance one row every 50 ms (20 rows/s) — time-based, so the scroll speed is the same on any refresh rate
   const fx={type:'spectro', title:'Spectrogram', input, output,
     controls:[
       ctrl('Floor',-120,-40,1,-90, v=>v+' dB', v=>{ an.minDecibels=Math.min(v, an.maxDecibels-1); }),
@@ -611,8 +611,10 @@ function makeSpectro(){
       fx.controls.forEach(c=>grid.appendChild(buildControl(c))); el.appendChild(grid);
     },
     frame(){
-      if(!cv||!playing) return;
-      if(frameDiv++ % SCROLL_EVERY) return;   // throttle scroll speed
+      if(!cv||!active) return;   // keeps scrolling through a reverb/delay tail after stop; idle once silent
+      const now=ctx.currentTime;
+      if(now-lastRow < ROW_INTERVAL) return;   // time-based throttle (at most one row per interval, no catch-up bursts)
+      lastRow=now;
       an.getByteFrequencyData(buf);
       const fs=ctx.sampleRate, fmin=20, fmax=Math.min(20000,fs/2);
       for(let x=0;x<W;x++){
@@ -661,7 +663,7 @@ function makeRTA(){
       fx.controls.forEach(c=>grid.appendChild(buildControl(c))); el.appendChild(grid);
     },
     frame(){ if(!cv) return; const now=ctx.currentTime, dt=clamp(now-lastT,0,0.1); lastT=now;
-      drawRTA(cv,an,buf,peaks,peakHold,holdOn, hoverX!=null?hoverX:lockX, playing, dt, tilt); }
+      drawRTA(cv,an,buf,peaks,peakHold,holdOn, hoverX!=null?hoverX:lockX, active, dt, tilt); }
   };
   return fx;
 }

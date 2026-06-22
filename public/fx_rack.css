@@ -6,7 +6,7 @@
   *{box-sizing:border-box}
   body{margin:0; background:var(--bg); color:var(--text);
     font:13.5px/1.45 system-ui,Segoe UI,Roboto,Arial,sans-serif}
-  header{padding:14px 20px; border-bottom:1px solid var(--line); display:flex; align-items:baseline; gap:14px; flex-wrap:wrap}
+  header{position:sticky; top:0; z-index:50; background:var(--bg); padding:14px 20px; border-bottom:1px solid var(--line); display:flex; align-items:baseline; gap:14px; flex-wrap:wrap}
   h1{margin:0; font-size:17px; font-weight:650}
   header .tag{color:var(--muted); font-size:12px}
   /* Precision mode toggle (header, pushed to the right) + hover infobox */
@@ -101,11 +101,12 @@
   .metrow .db{width:54px; text-align:right; font-variant-numeric:tabular-nums}
 
   .cols{display:grid; grid-template-columns:1fr 320px; gap:16px}
-  @media(max-width:860px){.cols{grid-template-columns:1fr}}
+  /* narrow screens: single column, and keep the player/master rail above the chain so transport stays on top */
+  @media(max-width:860px){ .cols{grid-template-columns:1fr} .cols>.side{order:-1} }
+  /* wide screens: player + master rail follows the page as the (taller) effect chain scrolls.
+     align-self:start shrinks it to its content so there's room to stick instead of stretching full-height. */
+  @media(min-width:861px){ .cols>.side{position:sticky; top:64px; align-self:start} }   /* 64px clears the sticky header so the rail doesn't slide under it */
   .sub{color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.09em; margin:0 0 10px}
-  kbd{background:var(--panel2); border:1px solid var(--line); border-bottom-width:2px; border-radius:5px; padding:1px 6px; font-size:11.5px}
-  /* keyboard-shortcuts card is irrelevant on touch devices (no physical keyboard) */
-  @media (pointer: coarse){ #keys{display:none} }
   .empty{color:var(--muted); text-align:center; padding:26px; border:1.5px dashed var(--line); border-radius:12px}
 
   /* Add-effect modal */

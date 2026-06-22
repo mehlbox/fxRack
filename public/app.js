@@ -128,10 +128,11 @@ function startSource(off){
   source.start(0, off); startCtxTime=ctx.currentTime; startOffset=off;
 }
 function play(){ if(!buffer) return; ensureCtx(); if(ctx.state==='suspended')ctx.resume(); if(playing)return;
-  rebuild(); startSource(startOffset % buffer.duration); playing=true; setPlayBtn(true); tick(); }
+  rebuild(); startSource(startOffset % buffer.duration); playing=true; setPlayBtn(true);
+  cancelAnimationFrame(rafId); tick(); }   // cancel any pending frame first, so a synchronous pause→play (e.g. seek) can't leave two loops running
 function pause(){ if(!playing)return; startOffset=pos(); source.onended=null; source.stop(); source=null; playing=false; setPlayBtn(false); }
 function stop(){ if(source){source.onended=null; try{source.stop();}catch(_){} source=null;} playing=false; startOffset=0;
-  setPlayBtn(false); updateSeek(0); cancelAnimationFrame(rafId); drawAll(); }
+  setPlayBtn(false); updateSeek(0); drawAll(); }   // don't kill the loop — let any reverb/delay tail keep scrolling until it goes silent
 function pos(){ if(!buffer)return 0; if(!playing)return startOffset; let p=startOffset+(ctx.currentTime-startCtxTime);
   if(source&&source.loop)p%=buffer.duration; return Math.min(p,buffer.duration); }
 
@@ -140,7 +141,17 @@ function updateSeek(t){ if(!buffer)return; if(!seeking)$('seek').value=Math.roun
   $('time').textContent=fmtT(t)+' / '+fmtT(buffer.duration); }
 
 // ============================================================ render loop
-function tick(){ if(playing&&!seeking)updateSeek(pos()); drawAll(); rafId=requestAnimationFrame(tick); }
+// Once started (on play), it keeps running while ANY effect is loaded — no audio is inspected, the
+// analyzers (e.g. the spectrogram) simply keep scrolling, so a reverb/delay tail can be watched after
+// Stop. It stops only when the chain is emptied (a "closed" rack uses no CPU). play() cancels any pending
+// frame before starting, so there's always exactly one loop.
+function tick(){
+  const was=active;
+  active = playing || effects.length>0;
+  if(!active){ if(was) drawAll(); rafId=0; return; }   // chain empty + stopped → settle to idle once, then stop
+  if(playing && !seeking) updateSeek(pos());
+  drawAll(); rafId=requestAnimationFrame(tick);
+}
 function drawAll(){ drawSpec(); drawMeters(); effects.forEach(e=>e.frame&&e.frame()); }
 
 const specBuf=new Float32Array(2048);   // eqRtaBuf / compBuf live in core.js (shared across effects + visualizers)
@@ -151,7 +162,7 @@ function drawSpec(){
   g.strokeStyle='#1c232d'; g.fillStyle='#5b6675'; g.font='9px system-ui'; g.lineWidth=1;
   [100,1000,10000].forEach(fr=>{ if(fr>fmax)return; const x=xOf(fr); g.beginPath();g.moveTo(x,0);g.lineTo(x,h-11);g.stroke();
     g.fillText(fr>=1000?(fr/1000)+'k':fr,x+2,h-2); });
-  if(!ctx||!playing)return;
+  if(!ctx||!active)return;
   specAnalyser.getFloatFrequencyData(specBuf);
   g.strokeStyle='#4fc3f7'; g.lineWidth=1.4; g.beginPath(); let started=false;
   const bins=specAnalyser.frequencyBinCount;
@@ -164,8 +175,10 @@ const mBuf=new Float32Array(1024); let pkL=0,pkR=0;
 function drawMeters(){
   if(!ctx)return;
   const read=an=>{ an.getFloatTimeDomainData(mBuf); let p=0; for(let i=0;i<mBuf.length;i++){const a=Math.abs(mBuf[i]); if(a>p)p=a;} return p; };
-  const L=playing?read(anL):0, R=playing?read(anR):0;
-  pkL=Math.max(L,pkL*0.92); pkR=Math.max(R,pkR*0.92);
+  const L=active?read(anL):0, R=active?read(anR):0;
+  // peak-hold with a slow release while there's sound (incl. a tail); snap empty once silent (the loop
+  // stops then, so a gradual release would otherwise never finish — leaving a residual bar)
+  pkL=active?Math.max(L,pkL*0.92):0; pkR=active?Math.max(R,pkR*0.92):0;
   const map=p=>{ const db=20*log10(p+1e-9); return {w:clamp((db+60)/60*100,0,100), db}; };
   const a=map(pkL), b=map(pkR);
   $('mL').style.width=a.w+'%'; $('mR').style.width=b.w+'%';
@@ -209,10 +222,17 @@ function updatePalette(){
     b.title=atType?('Limit reached — max '+MAX_PER_TYPE+' of this effect')
                   :(full?('Chain is full — max '+MAX_TOTAL+' effects'):''); });
 }
-$('clear').onclick=()=>{
+$('clear_chain').onclick=()=>{
   const clearing=effects.slice();
   clearing.forEach(e=>setEffectBypass(e,true));
   setTimeout(()=>{ for(const e of clearing){ const i=effects.indexOf(e); if(i>=0)effects.splice(i,1); } renderChain(); rebuild(); },16);
+};
+// bypass all / un-bypass all (toggles: if everything is already bypassed, turn them all back on)
+$('bypass_chain').onclick=()=>{
+  if(!effects.length) return;
+  const allByp=effects.every(e=>e.bypass);
+  effects.forEach(e=>setEffectBypass(e,!allByp));
+  renderChain();
 };
 
 // Add-effect modal: close via ✕, backdrop click, or Escape

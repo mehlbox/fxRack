@@ -9,7 +9,7 @@
 <body>
 <header>
   <h1>FX Rack</h1>
-  <span class="tag">real-time audio effects chain · Web Audio API</span>
+  <span class="tag">browser based real-time audio effects chain</span>
   <div class="wkwrap">
     <label class="wkmode">
       <input id="wkmode" type="checkbox" />
@@ -26,38 +26,41 @@
 
 <div class="wrap">
 
-  <!-- FILE + TRANSPORT -->
-  <div class="panel">
-    <div class="row">
-      <div id="drop" class="drop"><b>Drop an audio file</b> or click to browse</div>
-      <button id="play" class="primary" disabled>▶ Play</button>
-      <button id="stop" disabled>■ Stop</button>
-      <label class="small" style="display:flex; align-items:center; gap:6px; cursor:pointer">
-        <input id="loop" type="checkbox" checked /> Loop
-      </label>
-    </div>
-    <input id="file" type="file" accept="audio/*" hidden />
-    <div class="seek">
-      <input id="seek" type="range" min="0" max="1000" value="0" disabled />
-      <span id="time" class="time">0:00 / 0:00</span>
-    </div>
-    <div id="fileinfo" class="small" style="margin-top:8px; display:none"></div>
-  </div>
-
   <div class="cols">
     <div>
       <!-- CHAIN -->
       <div class="panel">
         <div class="row between" style="margin-bottom:12px">
-          <p class="sub" style="margin:0">Signal chain &nbsp;<span class="small" style="text-transform:none; letter-spacing:0">input → … → master</span></p>
-          <button id="clear" class="icon">Clear</button>
+          <p class="sub" style="margin:0">Signal chain · <span class="small" style="text-transform:none; letter-spacing:0">Audio Player → … → Master</span></p>
+          <button id="bypass_chain" class="icon">bypass all effects</button>
+          <button id="clear_chain" class="icon">remove all effects</button>
         </div>
         <div id="chain"></div>
       </div>
     </div>
 
-    <!-- MASTER -->
-    <div>
+    <!-- PLAYER + MASTER (sticky rail) -->
+    <div class="side">
+      <!-- FILE + TRANSPORT -->
+      <div class="panel">
+        <p class="sub">Audio Player</p>
+        <div class="row">
+          <div id="drop" class="drop"><b>Drop an audio file</b> or click to browse</div>
+          <button id="play" class="primary" disabled>▶ Play</button>
+          <button id="stop" disabled>■ Stop</button>
+          <label class="small" style="display:flex; align-items:center; gap:6px; cursor:pointer">
+            <input id="loop" type="checkbox" checked /> Loop
+          </label>
+        </div>
+        <input id="file" type="file" accept="audio/*" hidden />
+        <div class="seek">
+          <input id="seek" type="range" min="0" max="1000" value="0" disabled />
+          <span id="time" class="time">0:00 / 0:00</span>
+        </div>
+        <div id="fileinfo" class="small" style="margin-top:8px; display:none"></div>
+      </div>
+
+      <!-- MASTER -->
       <div class="panel">
         <p class="sub">Master out</p>
         <label class="ctrl">
@@ -70,12 +73,6 @@
 
         <p class="sub" style="margin:16px 0 8px">Output spectrum</p>
         <canvas id="spec" width="600" height="150"></canvas>
-      </div>
-
-      <div class="panel small" id="keys">
-        <p class="sub">Keys</p>
-        <kbd>Space</kbd> play/pause · <kbd>L</kbd> loop<br><br>
-        Drag effects with the <b>↑ ↓</b> buttons, bypass with <b><svg class="i pw" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 3v7"/><path d="M7.4 6.6a7 7 0 1 0 9.2 0"/></svg></b>, remove with <b>✕</b>. The signal flows top→bottom into the master.
       </div>
     </div>
   </div>
