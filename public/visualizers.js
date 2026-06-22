@@ -407,12 +407,13 @@ function drawCorr(cv,corr){
 }
 
 // ============================================================ saturator transfer curve (the exact waveshaper curve)
-function drawSaturator(cv,curve,pk){
+function drawSaturator(cv,curve,pk,autoDb){
   const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
   const xOf=x=>(x+1)/2*w, yOf=y=>h-(y+1)/2*h;       // -1..1 -> px
   g.strokeStyle='#1c232d'; g.lineWidth=1;
   for(let v=-1;v<=1.001;v+=0.5){ const x=xOf(v); g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); const y=yOf(v); g.beginPath();g.moveTo(0,y);g.lineTo(w,y);g.stroke(); }
   g.fillStyle='#5b6675'; g.font='9px system-ui'; g.fillText('input →',w-44,h-4); g.save(); g.translate(9,44); g.rotate(-Math.PI/2); g.fillText('output →',0,0); g.restore();
+  if(autoDb!=null){ g.fillStyle='#8a96a6'; g.fillText('auto gain '+(autoDb>=0?'+':'')+autoDb.toFixed(1)+' dB', 4, 10); }   // makeup the Drive auto-applies
   g.strokeStyle='#3a4654'; g.setLineDash([4,4]); g.beginPath(); g.moveTo(xOf(-1),yOf(-1)); g.lineTo(xOf(1),yOf(1)); g.stroke(); g.setLineDash([]);  // 1:1 reference
   if(pk>0.001){ g.fillStyle='rgba(79,195,247,0.08)'; g.fillRect(xOf(-pk),0,xOf(pk)-xOf(-pk),h);   // exercised input range
     g.strokeStyle='rgba(79,195,247,.3)'; [pk,-pk].forEach(v=>{ const x=xOf(v); g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); }); }

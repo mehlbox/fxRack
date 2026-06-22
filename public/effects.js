@@ -905,19 +905,26 @@ function makeSaturator(){
   const harm=ctx.createAnalyser(); harm.fftSize=4096; harm.smoothingTimeConstant=.6; post.connect(harm);  // harmonic content (off internal node)
   const inBuf=new Float32Array(inTap.fftSize), harmBuf=new Float32Array(harm.frequencyBinCount);
 
-  let drive=6, bias=0, mode='soft';
+  let drive=6, bias=0, mode='soft', autoDb=0;
   const N=2048, curve=new Float32Array(N);
   const shape=x=> mode==='hard'? clamp(x,-1,1) : mode==='fold'? Math.sin(x*1.5) : Math.tanh(x);
-  // drive x, offset by the bias (asymmetry -> even harmonics), subtract the value at x=0 so
-  // silence stays silent, then normalise by the curve's ACTUAL peak so the output spans ~±1.
-  // Normalising by the peak (not the endpoint) is what keeps Hard smooth: its endpoint saturates,
-  // so an endpoint-based norm collapses to ~0 as bias rises and the gain explodes / snaps.
+  const REF=0.25, CEIL=0.89;   // ~-12 dBFS reference sine for loudness; ~-1 dBFS peak ceiling (true-peak headroom)
+  // Drive x into the nonlinearity (bias offsets it -> even harmonics; its DC is subtracted so silence stays
+  // silent), then apply AUTOMATIC output gain. Two constraints, take the smaller — real saturator gain-staging:
+  //   * loudness: restore a reference sine's RMS, so raising Drive trades clean for grit at ~constant level;
+  //   * peak guard: keep the full-range curve peak <= CEIL, so an asymmetric (biased) curve can't slam the
+  //     +-1 clamp and hard-clip. Without this, Bias squashes the small reference -> makeup explodes -> clips.
+  // The CEIL also leaves ~1 dB for the 4x-oversampler's inter-sample overshoot. ('Output' is a manual trim on top.)
   const buildCurve=()=>{
     const k=Math.pow(10,drive/20), b=k*bias, dc=shape(b);
     let peak=1e-6;
     for(let i=0;i<N;i++){ const y=shape(k*(i/(N-1)*2-1)+b)-dc; curve[i]=y; const a=y<0?-y:y; if(a>peak)peak=a; }
-    const g=1/peak;
-    for(let i=0;i<N;i++){ const v=curve[i]*g; curve[i]=v>1?1:v<-1?-1:v; }
+    let inSq=0,outSq=0; const M=1024;                                      // RMS of a reference sine, pre vs post curve
+    for(let j=0;j<M;j++){ const s=Math.sin(2*Math.PI*j/M)*REF, y=shape(k*s+b)-dc; inSq+=s*s; outSq+=y*y; }
+    const Arms=Math.sqrt(inSq/Math.max(outSq,1e-12));                      // loudness makeup = inRMS / outRMS
+    const A=clamp(Math.min(Arms, CEIL/peak), 0, 4);                        // ...capped so the curve peak <= CEIL
+    autoDb=20*log10(A+1e-9);
+    for(let i=0;i<N;i++){ const v=curve[i]*A; curve[i]=v>1?1:v<-1?-1:v; }  // apply makeup, then brickwall clamp
     shaper.curve=curve;
   };
   buildCurve();
@@ -930,7 +937,7 @@ function makeSaturator(){
       ctrl('Drive',0,48,.5,drive, f.db, v=>{drive=v; buildCurve();}),
       ctrl('Bias',-100,100,1,0, f.pct, v=>{bias=v/100*0.9; buildCurve();}),
       ctrl('Mix',0,100,1,100, f.pct, setMix),
-      ctrl('Output',-24,12,.5,0, f.db, v=>post.gain.value=Math.pow(10,v/20)),
+      ctrl('Output',-24,12,.5,0, f.db, v=>post.gain.value=Math.pow(10,v/20)),   // manual trim on top of the auto-gain
     ],
     buildBody(el){
       const bar=document.createElement('div'); bar.className='eqbar';
@@ -951,7 +958,7 @@ function makeSaturator(){
     },
     frame(){
       let pk=0; if(playing){ inTap.getFloatTimeDomainData(inBuf); for(let i=0;i<inBuf.length;i++){const a=Math.abs(inBuf[i]); if(a>pk)pk=a;} }
-      if(cv) drawSaturator(cv,curve,pk);
+      if(cv) drawSaturator(cv,curve,pk,autoDb);
       if(hcv) drawHarmonics(hcv,harm,harmBuf);
     }
   };
