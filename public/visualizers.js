@@ -150,9 +150,8 @@ function drawComp(cv,comp,makeup,inDb){
 }
 
 // ============================================================ compressor time-domain step response (input/output level + gain reduction over time)
-// A synthetic burst (quiet → loud above threshold → quiet) pushed through the SAME gain-computer +
-// attack/hold/release ballistics the audio uses — so the graph always responds to the controls,
-// playing or not, and visibly shows the attack ramp, the hold plateau, and the release tail.
+// An illustrative one-pole burst response. DynamicsCompressorNode does not expose its
+// internal detector, so this explains the controls without claiming a sample-exact trace.
 function drawCompTime(cv,comp,makeup,relSec,holdSec){
   const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
   const xOf=i=>i/(w-1)*w;
@@ -160,9 +159,7 @@ function drawCompTime(cv,comp,makeup,relSec,holdSec){
   // test burst: quiet baseline, a loud sustain above threshold, then back to quiet.
   const loudDb=-1, quietDb=-24;
   const grQuiet=Math.max(0, quietDb-compCurve(quietDb,T,R,W));   // resting reduction; the envelope starts settled here
-  // professional ballistics: a one-pole exponential drives the reduction toward the target at each instant.
-  // attack & release are time CONSTANTS — ~63% of the step in one time, ~99% after ~5× — exactly how analog
-  // and most digital comp gear (and the native DynamicsCompressor) behave. Hold pins release to its 1 s max.
+  // Attack and release are shown as one-pole time constants: ~63% of the change per constant.
   const aShow=Math.max(atk*5,.006), rShow=holdSec+Math.max(relSec*5,.008), pad=Math.max(.004,(aShow+rShow)*.04);
   const totalT=clamp(pad+aShow+rShow+pad, .03, 6), jumpT=pad, dropT=pad+aShow, relT=dropT+holdSec;
   // simulate the gain-reduction envelope, one step per pixel
@@ -171,8 +168,8 @@ function drawCompTime(cv,comp,makeup,relSec,holdSec){
   for(let i=0;i<N;i++){
     const t=i*dt, inDb=(t<jumpT||t>=dropT)?quietDb:loudDb;
     const targetGR=Math.max(0, inDb-compCurve(inDb,T,R,W));
-    if(targetGR>=grC) holdUntil=t+holdSec;                    // re-arm while the reduction is rising/at target; start the countdown the moment it would fall
-    const tau = targetGR>grC ? atk : (t<holdUntil ? 1 : relSec);   // attack rising, release falling; hold pins release to 1 s
+    if(targetGR>=grC) holdUntil=t+holdSec;
+    const tau = targetGR>grC ? atk : (t<holdUntil ? 1 : relSec);
     grC += (targetGR-grC) * (tau>0 ? 1-Math.exp(-dt/tau) : 1);
     inA[i]=inDb; outA[i]=inDb-grC+mk;
   }
@@ -190,10 +187,9 @@ function drawCompTime(cv,comp,makeup,relSec,holdSec){
   for(let t=step; t<totalT-step*.5; t+=step){ const x=t/totalT*w;
     g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke();
     g.fillText(Math.round(t*1000)+(ti++?'':' ms'), x+2, h-4); }
-  // phase boundaries: attack start + signal drop (hold start)
+  // phase boundaries: attack start + signal drop
   g.strokeStyle='rgba(120,132,148,.22)';
   [jumpT,dropT].forEach(tt=>{ const x=tt/totalT*w; g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); });
-  // dedicated hold → release divider (only when there is a hold window)
   if(holdSec>0){ const x=relT/totalT*w; g.strokeStyle='rgba(120,132,148,.55)'; g.setLineDash([3,3]);
     g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); g.setLineDash([]); }
   // threshold reference
@@ -230,7 +226,7 @@ function drawCompTime(cv,comp,makeup,relSec,holdSec){
   g.fillStyle='#5b6675'; g.fillText('input',5,h-4); g.fillStyle='#ffb74d'; g.fillText('output',38,h-4);
 }
 
-// ============================================================ limiter transfer curve (brickwall: 1:1 up to the ceiling, then flat)
+// ============================================================ native peak-compressor transfer curve (not a brickwall)
 function drawLimiter(cv,lim,inDb){
   const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
   const lo=-60, hi=0, sp=hi-lo;
@@ -240,13 +236,13 @@ function drawLimiter(cv,lim,inDb){
   g.strokeStyle='#1c232d'; g.fillStyle='#5b6675'; g.font='9px system-ui'; g.lineWidth=1;
   for(let d=-48;d<0;d+=12){ const x=xOf(d); g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); const y=yOf(d); g.beginPath();g.moveTo(0,y);g.lineTo(w,y);g.stroke(); }
   g.fillText('input →',w-42,h-3); g.save(); g.translate(9,40); g.rotate(-Math.PI/2); g.fillText('output →',0,0); g.restore();
-  // "limited" zone — output can never rise above the ceiling
+  // compression zone — the native 20:1 curve still rises above threshold
   g.fillStyle='rgba(239,83,80,0.07)'; g.fillRect(0,0,w,yOf(T));
   // 1:1 diagonal (no-limiting reference)
   g.strokeStyle='#3a4654'; g.setLineDash([4,4]); g.beginPath(); g.moveTo(xOf(lo),yOf(lo)); g.lineTo(xOf(hi),yOf(hi)); g.stroke(); g.setLineDash([]);
-  // ceiling line (the brickwall cap)
+  // threshold line
   g.strokeStyle='rgba(239,83,80,.5)'; g.setLineDash([5,3]); g.beginPath(); g.moveTo(0,yOf(T)); g.lineTo(w,yOf(T)); g.stroke(); g.setLineDash([]);
-  g.fillStyle='rgba(239,83,80,.85)'; g.fillText('ceiling', 3, yOf(T)-3);
+  g.fillStyle='rgba(239,83,80,.85)'; g.fillText('threshold', 3, yOf(T)-3);
   // transfer curve
   g.strokeStyle='#ef5350'; g.lineWidth=2; g.beginPath();
   for(let i=0;i<=w;i++){ const Lin=lo+i/w*sp; const out=clamp(compCurve(Lin,T,R,W), lo-12, hi+12); i?g.lineTo(i,yOf(out)):g.moveTo(i,yOf(out)); }
@@ -323,7 +319,7 @@ function drawDelay(cv, timeSec, fb, mix, toneHz){
 function drawReverb(cv,pre,T,dec,build,diff){
   const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
   const total=Math.max(.05, pre+T), xOf=t=>t/total*w;
-  const env=t=> (build>0? Math.min(1,t/build):1) * Math.pow(Math.max(0,1-t/T),dec); // build-up × decay
+  const env=t=> (build>0? Math.min(1,t/build):1) * Math.pow(10,-3*Math.pow(t/T,dec)); // build-up × T60 tail curve
   // diffusion texture: low diffusion -> jagged tail (discrete echoes), high -> smooth. deterministic so it doesn't shimmer.
   const wig=(diff!=null?1-diff/100:0), jit=i=>{ const s=Math.sin(i*12.9898+i*i*0.017)*43758.5453; return 1 + wig*0.16*((s-Math.floor(s))*2-1); };
   const yEnv=(t,i)=> h - Math.min(1, env(t)*jit(i))*(h-5);
@@ -340,9 +336,11 @@ function drawReverb(cv,pre,T,dec,build,diff){
   for(let i=0;i<=M;i++){ const t=i/M*T, x=xOf(pre+t), y=yEnv(t,i); i?g.lineTo(x,y):g.moveTo(x,y); }
   g.stroke();
   g.fillStyle='#8a96a6';
-  g.fillText(T.toFixed(2)+' s decay'+(pre>0?'  ·  '+Math.round(pre*1000)+' ms pre':'')+(build>0?'  ·  '+Math.round(build*1000)+' ms build':''), 6, 12);
+  g.fillText(T.toFixed(2)+' s T60'+(pre>0?'  ·  '+Math.round(pre*1000)+' ms pre':'')+(build>0?'  ·  '+Math.round(build*1000)+' ms build':''), 6, 12);
 }
-// reverb wet-tone response: low cut (HPF) × high cut (LPF) × an approx HF-damp high rolloff
+// Reverb wet-EQ response: low/high cuts plus a late-tail HF-damp preview. The real
+// IR damping changes over time; this uses the same one-pole cutoff at 75% of the tail
+// so the graph makes the control's tonal consequence visible without claiming a static filter.
 function drawReverbFreq(cv,loCut,hiCut,damp){
   const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
   const fs=ctx.sampleRate, fmin=20, fmax=fmax2(fs), xOf=fr=>log10(fr/fmin)/log10(fmax/fmin)*w;
@@ -354,13 +352,19 @@ function drawReverbFreq(cv,loCut,hiCut,damp){
   for(let i=0;i<N;i++) freqs[i]=fmin*Math.pow(fmax/fmin,i/(N-1));
   loCut.getFrequencyResponse(freqs,m1,ph); hiCut.getFrequencyResponse(freqs,m2,ph);
   const loOn=loCut.frequency.value>20, hiOn=hiCut.frequency.value<20000;   // a cut parked at its extreme is "off" → draw it flat (no edge roll-off)
-  const dAmt=damp/100, dampMag=fr=>1 - dAmt*clamp(Math.log2(fr/1000)/Math.log2(12000/1000),0,1);  // tail darkening (approx)
+  const dAmt=damp/100, previewProgress=.75;
+  const dampMag=fr=>{
+    if(!dAmt)return 1;
+    const cutoff=18000*Math.pow(1500/18000,dAmt*previewProgress);
+    const a=1-Math.exp(-2*Math.PI*cutoff/fs), b=1-a, w0=2*Math.PI*fr/fs;
+    return a/Math.sqrt(1+b*b-2*b*Math.cos(w0));
+  };
   g.beginPath();
   for(let i=0;i<N;i++){ const mag=(loOn?m1[i]:1)*(hiOn?m2[i]:1)*dampMag(freqs[i]), x=xOf(freqs[i]), y=yOf(20*log10(mag+1e-9)); i?g.lineTo(x,y):g.moveTo(x,y); }
   g.strokeStyle='#b388ff'; g.lineWidth=1.7; g.stroke();
   g.lineTo(xOf(freqs[N-1]),h); g.lineTo(xOf(freqs[0]),h); g.closePath();
   g.fillStyle='rgba(179,136,255,0.16)'; g.fill();
-  g.fillStyle='#8a96a6'; g.fillText('wet tone'+(dAmt>0?' · +HF damp':''), 6, 12);
+  g.fillStyle='#8a96a6'; g.fillText('wet EQ'+(damp>0?' · HF damp @ 75% tail':' · HF damp off'), 6, 12);
 }
 // reverb stereo width: a centre-out gauge (mono = collapsed, 100% = half, 200% = full)
 function drawReverbWidth(cv,wPct){
@@ -406,14 +410,14 @@ function drawCorr(cv,corr){
   g.fillStyle='#e6edf3'; g.font='10px system-ui'; g.fillText(corr.toFixed(2),mid-9,h-1);
 }
 
-// ============================================================ saturator transfer curve (the exact waveshaper curve)
+// ============================================================ saturator transfer curve (waveshaper before its DC blocker)
 function drawSaturator(cv,curve,pk,autoDb){
   const g=cv.getContext('2d'), w=cv.width, h=cv.height; g.clearRect(0,0,w,h);
   const xOf=x=>(x+1)/2*w, yOf=y=>h-(y+1)/2*h;       // -1..1 -> px
   g.strokeStyle='#1c232d'; g.lineWidth=1;
   for(let v=-1;v<=1.001;v+=0.5){ const x=xOf(v); g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); const y=yOf(v); g.beginPath();g.moveTo(0,y);g.lineTo(w,y);g.stroke(); }
   g.fillStyle='#5b6675'; g.font='9px system-ui'; g.fillText('input →',w-44,h-4); g.save(); g.translate(9,44); g.rotate(-Math.PI/2); g.fillText('output →',0,0); g.restore();
-  if(autoDb!=null){ g.fillStyle='#8a96a6'; g.fillText('auto gain '+(autoDb>=0?'+':'')+autoDb.toFixed(1)+' dB', 4, 10); }   // makeup the Drive auto-applies
+  if(autoDb!=null){ g.fillStyle='#8a96a6'; g.fillText('auto gain '+(autoDb>=0?'+':'')+autoDb.toFixed(1)+' dB', 4, 10); }
   g.strokeStyle='#3a4654'; g.setLineDash([4,4]); g.beginPath(); g.moveTo(xOf(-1),yOf(-1)); g.lineTo(xOf(1),yOf(1)); g.stroke(); g.setLineDash([]);  // 1:1 reference
   if(pk>0.001){ g.fillStyle='rgba(79,195,247,0.08)'; g.fillRect(xOf(-pk),0,xOf(pk)-xOf(-pk),h);   // exercised input range
     g.strokeStyle='rgba(79,195,247,.3)'; [pk,-pk].forEach(v=>{ const x=xOf(v); g.beginPath();g.moveTo(x,0);g.lineTo(x,h);g.stroke(); }); }

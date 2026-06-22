@@ -20,12 +20,43 @@ let startCtxTime=0, startOffset=0, rafId=0;
 const effects=[];           // ordered chain
 let nextId=1;
 
+// The rack is deliberately a stereo processor. Web Audio up-mixes mono files and
+// down-mixes larger layouts using its standard speaker interpretation before they
+// reach any effect, meter, or goniometer.
+function stereoBus(){
+  const n=ctx.createGain();
+  n.channelCount=2;
+  n.channelCountMode='explicit';
+  n.channelInterpretation='speakers';
+  return n;
+}
+
+// UI events arrive on the main thread. A short native AudioParam ramp prevents
+// discontinuities/zipper noise from direct value assignment during playback.
+function setParamSmooth(param,value,seconds=.012){
+  // Before the first user gesture the context is suspended, so scheduled ramps do
+  // not advance. Apply the intrinsic value directly there; otherwise initial graphs
+  // would show browser defaults (not the effect's declared defaults).
+  if(!ctx || !Number.isFinite(value) || ctx.state!=='running' || seconds<=0){
+    if(ctx) param.cancelScheduledValues(ctx.currentTime);
+    param.value=value;
+    return;
+  }
+  const t=ctx.currentTime;
+  let held=false;
+  if(typeof param.cancelAndHoldAtTime==='function'){
+    try{ param.cancelAndHoldAtTime(t); held=true; }catch(_){}
+  }
+  if(!held){ param.cancelScheduledValues(t); param.setValueAtTime(param.value,t); }
+  param.linearRampToValueAtTime(value,t+seconds);
+}
+
 function ensureCtx(){
   if(ctx) return;
   ctx=new (window.AudioContext||window.webkitAudioContext)();
-  inputBus  = ctx.createGain();
-  masterGain= ctx.createGain();
-  outBus    = ctx.createGain();
+  inputBus  = stereoBus();
+  masterGain= stereoBus();
+  outBus    = stereoBus();
   specAnalyser=ctx.createAnalyser(); specAnalyser.fftSize=4096; specAnalyser.smoothingTimeConstant=.78;
   splitter  = ctx.createChannelSplitter(2);
   anL=ctx.createAnalyser(); anR=ctx.createAnalyser(); anL.fftSize=anR.fftSize=1024;
@@ -38,15 +69,37 @@ function ensureCtx(){
   outBus.connect(splitter); splitter.connect(anL,0); splitter.connect(anR,1);
 }
 
-function setMasterGain(db){ masterGain.gain.value=Math.pow(10,db/20); }
+function setMasterGain(db){ setParamSmooth(masterGain.gain,Math.pow(10,db/20)); }
+
+// Each effect keeps a permanent native dry/wet wrapper. Bypassing becomes a short
+// crossfade and its internal state remains warm instead of being disconnected.
+function initEffectRouting(fx){
+  fx.chainInput=stereoBus();
+  fx.chainOutput=stereoBus();
+  fx._wetRoute=stereoBus();
+  fx._dryRoute=stereoBus();
+  fx.chainInput.connect(fx.input);
+  fx.chainInput.connect(fx._dryRoute);
+  fx.output.connect(fx._wetRoute);
+  fx._wetRoute.connect(fx.chainOutput);
+  fx._dryRoute.connect(fx.chainOutput);
+  setEffectBypass(fx,false,true);
+}
+
+function setEffectBypass(fx,on,immediate=false){
+  fx.bypass=on;
+  const time=immediate?0:.012;
+  setParamSmooth(fx._wetRoute.gain,on?0:1,time);
+  setParamSmooth(fx._dryRoute.gain,on?1:0,time);
+}
 
 // rebuild only the inter-module wiring; internal effect graphs are persistent
 function rebuild(){
   if(!ctx) return;
   try{inputBus.disconnect();}catch(_){}
-  effects.forEach(e=>{ try{e.output.disconnect();}catch(_){} });
+  effects.forEach(e=>{ try{e.chainOutput.disconnect();}catch(_){} });
   let prev=inputBus;
-  effects.filter(e=>!e.bypass).forEach(e=>{ prev.connect(e.input); prev=e.output; });
+  effects.forEach(e=>{ prev.connect(e.chainInput); prev=e.chainOutput; });
   prev.connect(masterGain);
 }
 

@@ -13,8 +13,8 @@ function makeEQ(){
   const isPass=m=> m==='hp'||m==='lp';
   // push a band's stored values into its biquad. disabled: pass filters open up, others go to 0 dB.
   const applyBand=b=>{ const n=b.node;
-    if(isPass(b.mode)){ n.type=b.mode==='hp'?'highpass':'lowpass'; n.frequency.value=b.enabled?b.freq:(b.mode==='hp'?10:22050); n.Q.value=b.q; }
-    else { n.type=b.mode==='shelf'?b.shelfType:'peaking'; n.frequency.value=b.freq; n.Q.value=b.q; n.gain.value=b.enabled?b.gain:0; }
+    if(isPass(b.mode)){ n.type=b.mode==='hp'?'highpass':'lowpass'; setParamSmooth(n.frequency,b.enabled?b.freq:(b.mode==='hp'?10:22050)); setParamSmooth(n.Q,b.q); }
+    else { n.type=b.mode==='shelf'?b.shelfType:'peaking'; setParamSmooth(n.frequency,b.freq); setParamSmooth(n.Q,b.q); setParamSmooth(n.gain,b.enabled?b.gain:0); }
   };
   const setEnabled=(b,on)=>{ b.enabled=on; applyBand(b); };
   const cycleMode=b=>{ b.mode=b.modes[(b.modes.indexOf(b.mode)+1)%b.modes.length]; applyBand(b); };
@@ -59,7 +59,7 @@ function makeEQ(){
     if(!playing) drawAll();
   };
 
-  const outTrim=ctrl('Output',-12,12,.5,0, f.db, v=>output.gain.value=Math.pow(10,v/20));   // overall trim to offset boosts
+  const outTrim=ctrl('Output',-12,12,.5,0, f.db, v=>setParamSmooth(output.gain,Math.pow(10,v/20)));   // overall trim to offset boosts
   let cv=null;
   const fx={type:'eq', title:'Parametric EQ', input, output, bands, rta, rtaOn:true,
     controls: [...bands.flatMap(b=>b.controls), outTrim],    // flattened, for init
@@ -156,10 +156,10 @@ function makeComp(){
   const inTap=ctx.createAnalyser(); inTap.fftSize=1024;
   input.connect(inTap); input.connect(comp); comp.connect(autoComp); autoComp.connect(makeup); makeup.connect(output);
   let cv=null, tcv=null, bar=null, dbEl=null, inDb=-120, lastT=0;   // inDb = ballistic operating-point level (attack/release smoothed)
-  // hold: the native DynamicsCompressor has no hold param, so we emulate one without a worklet —
-  // while the level sits below threshold we pin release to the node's max (1 s) so its own gain
-  // reduction barely decays ("held"), then hand back the user's release once the hold window ends.
-  let relSec=.120, holdSec=0, holdUntil=0;
+  // Hold is implemented with the longest release the native compressor exposes while
+  // the hold window is armed. When it ends, the selected release takes over again.
+  let thresholdDb=-10, kneeDb=6, relSec=.120, holdSec=0, holdUntil=0, activeRelease=comp.release.value;
+  const setRelease=v=>{ if(Math.abs(v-activeRelease)<1e-6)return; activeRelease=v; setParamSmooth(comp.release,v,.004); };
   // cancel the node's automatic makeup so Makeup=0 is unity (pure attenuation, matching the graph & pro gear);
   // re-measure when threshold/ratio/knee change (debounced — the makeup depends only on those three).
   let calibT=null;
@@ -168,13 +168,13 @@ function makeComp(){
   const scheduleCalib=()=>{ if(calibT)clearTimeout(calibT); calibT=setTimeout(calibrate,60); };
   const fx={type:'comp', title:'Compressor', input, output, comp,
     controls:[
-      ctrl('Threshold',-60,0,.5,-10, f.db, v=>{comp.threshold.value=v; scheduleCalib();}),
-      ctrl('Ratio',1,20,.1,4, f.x, v=>{comp.ratio.value=v; scheduleCalib();}),
-      ctrl('Knee',0,40,.5,6, v=>v.toFixed(0)+' dB', v=>{comp.knee.value=v; scheduleCalib();}),
-      ctrl('Attack',0,200,1,5, f.ms, v=>comp.attack.value=v/1000),
-      ctrl('Hold',0,300,1,0, f.ms, v=>holdSec=v/1000),                 // holds the reduction after the level drops below threshold
-      ctrl('Release',10,1000,1,120, f.ms, v=>{ relSec=v/1000; comp.release.value=relSec; }),
-      ctrl('Makeup',0,24,.5,0, f.db, v=>makeup.gain.value=Math.pow(10,v/20)),
+      ctrl('Threshold',-60,0,.5,-10, f.db, v=>{thresholdDb=v; setParamSmooth(comp.threshold,v); scheduleCalib();}),
+      ctrl('Ratio',1,20,.1,4, f.x, v=>{setParamSmooth(comp.ratio,v); scheduleCalib();}),
+      ctrl('Knee',0,40,.5,6, v=>v.toFixed(0)+' dB', v=>{kneeDb=v; setParamSmooth(comp.knee,v); scheduleCalib();}),
+      ctrl('Attack',0,200,1,5, f.ms, v=>setParamSmooth(comp.attack,v/1000)),
+      ctrl('Hold',0,300,1,0, f.ms, v=>holdSec=v/1000),
+      ctrl('Release',10,1000,1,120, f.ms, v=>{ relSec=v/1000; if(ctx.currentTime>=holdUntil)setRelease(relSec); }),
+      ctrl('Makeup',0,24,.5,0, f.db, v=>setParamSmooth(makeup.gain,Math.pow(10,v/20))),
     ],
     buildBody(el){
       const row=document.createElement('div'); row.className='fxrow';
@@ -189,7 +189,7 @@ function makeComp(){
       right.appendChild(grid);
       row.append(left,right); el.appendChild(row);
       const tl=document.createElement('div'); tl.className='sub'; tl.style.margin='14px 0 6px';
-      tl.textContent='Time domain · modeled step response · shaded = gain reduction (responds live to attack · hold · release)';
+      tl.textContent='Time domain · modeled step response · shaded = gain reduction (attack · hold · release)';
       el.appendChild(tl);
       tcv=document.createElement('canvas'); tcv.width=600; tcv.height=130; el.appendChild(tcv);
     },
@@ -197,15 +197,15 @@ function makeComp(){
       inTap.getFloatTimeDomainData(compBuf); let p=0; for(let i=0;i<compBuf.length;i++){const a=Math.abs(compBuf[i]); if(a>p)p=a;}
       const target = playing ? 20*log10(p+1e-9) : -120;
       const now=ctx.currentTime, dt=clamp(now-lastT,0,0.1); lastT=now;
-      // hold: re-arm the window every frame the level is above threshold; while it stays armed pin
-      // release to the node max so the native reduction is held, then restore the user's release.
-      if(playing && target>comp.threshold.value) holdUntil = now + holdSec;
-      const wantRel = now<holdUntil ? 1 : relSec;
-      if(comp.release.value!==wantRel) comp.release.value=wantRel;
+      // Start/re-arm hold whenever the signal enters the compressor's soft knee.
+      // The native release maximum is one second; it keeps the current reduction in
+      // place as closely as the node can without a custom processor.
+      if(playing && holdSec>0 && target>thresholdDb-kneeDb/2) holdUntil=now+holdSec;
+      const holding=playing && holdSec>0 && now<holdUntil;
+      setRelease(holding?1:relSec);
       // Move the operating point with the compressor's own ballistics instead of the raw amplitude:
-      // a one-pole follower using attack when the level rises and the *current* release when it
-      // falls — so a high release (or an active hold) makes the dot glide back slowly.
-      const tau = target>inDb ? comp.attack.value : comp.release.value;
+      // a one-pole follower using attack when the level rises and the active release when it falls.
+      const tau = target>inDb ? comp.attack.value : activeRelease;
       inDb += (target-inDb) * (tau>0 ? 1-Math.exp(-dt/tau) : 1);
       const gr=-comp.reduction;
       if(bar){ bar.style.width=clamp(gr/24*100,0,100)+'%'; dbEl.textContent=gr<0.1?'0 dB':'-'+gr.toFixed(1)+' dB'; }
@@ -217,7 +217,8 @@ function makeComp(){
 }
 
 function makeDeess(){
-  // band-selective de-esser (all native nodes, no worklet -> no clicks):
+  // Native dynamic-notch de-esser. This is deliberately labelled as a dynamic EQ
+  // rather than pretending to be a conventional split-band/wideband de-esser.
   //   a peaking filter on the sibilance band whose cut is driven *down* by a side-chain
   //   envelope of that same band — so ONLY the sibilance ducks (not the whole signal), and
   //   the notch you hear is exactly the notch the graph draws (it renders this very filter).
@@ -226,7 +227,7 @@ function makeDeess(){
   input.connect(peak); peak.connect(output);                  // main path: the dynamic notch
 
   // ---- side-chain detector on the sibilance band -> drives peak.gain ----
-  const bp=ctx.createBiquadFilter(); bp.type='bandpass'; bp.Q.value=1.2;
+  const bp=ctx.createBiquadFilter(); bp.type='bandpass'; bp.Q.value=1.6;
   const rect=ctx.createWaveShaper(); rect.oversample='none';
   const NR=2048, rc=new Float32Array(NR); for(let i=0;i<NR;i++) rc[i]=Math.abs(i/(NR-1)*2-1); rect.curve=rc;  // |x|
   const det=ctx.createGain(); det.gain.value=2;               // rough mean->peak calibration
@@ -247,16 +248,18 @@ function makeDeess(){
   const cutBuf=new Float32Array(cutTap.fftSize);
   const viz=ctx.createBiquadFilter(); viz.type='peaking'; viz.Q.value=1.6;   // off-graph twin of peak, drawn by drawDeess
 
-  const setFreq=v=>{ peak.frequency.value=v; bp.frequency.value=v; };
-  const setReact=ms=>{ env.frequency.value=clamp(1000/(2*Math.PI*ms),1,500); };   // detector smoothing; 1 Hz floor, like the gate/expander
+  const setFreq=v=>{ setParamSmooth(peak.frequency,v); setParamSmooth(bp.frequency,v); };
+  const setWidth=v=>{ setParamSmooth(peak.Q,v); setParamSmooth(bp.Q,v); viz.Q.value=v; };
+  const setReact=ms=>{ setParamSmooth(env.frequency,clamp(1000/(2*Math.PI*ms),1,500)); };   // detector smoothing; 1 Hz floor, like the gate/expander
   let cv=null, bar=null, dbEl=null;
   const fx={type:'deess', title:'De-esser', input, output,
     controls:[
       ctrl('Frequency',2000,12000,10,6500, f.hz, setFreq),
-      ctrl('Threshold',-60,0,.5,thDb, f.db, v=>{thDb=v; buildCurve();}),
+      ctrl('Band Q',0.5,4,.1,1.6, f.q, setWidth),
+      ctrl('Detector threshold',-60,0,.5,thDb, f.db, v=>{thDb=v; buildCurve();}),
       ctrl('Ratio',1,20,.1,ratio, f.x, v=>{ratio=v; buildCurve();}),
       ctrl('Range',3,30,1,24, v=>v+' dB', v=>{maxCut=v; buildCurve();}),  // max attenuation depth (was a hardcoded 24 dB)
-      ctrl('Attack/Release',2,160,1,8, f.ms, setReact),  // symmetric detector — same time for ducking + recovery (bound)
+      ctrl('Response',2,160,1,8, f.ms, setReact),  // symmetric detector — same time for ducking + recovery (bound)
     ],
     buildBody(el){
       const lbl=document.createElement('div'); lbl.className='sub'; lbl.style.margin='0 0 6px';
@@ -271,7 +274,7 @@ function makeDeess(){
     frame(){
       cutTap.getFloatTimeDomainData(cutBuf); let s=0; for(let i=0;i<cutBuf.length;i++)s+=cutBuf[i];
       const gr = playing ? clamp(-s/cutBuf.length,0,maxCut) : 0;   // current cut depth (dB), read off the side-chain
-      if(bar){ bar.style.width=clamp(gr/24*100,0,100)+'%'; dbEl.textContent=gr<0.1?'0 dB':'-'+gr.toFixed(1)+' dB'; }
+      if(bar){ bar.style.width=clamp(gr/maxCut*100,0,100)+'%'; dbEl.textContent=gr<0.1?'0 dB':'-'+gr.toFixed(1)+' dB'; }
       if(cv) drawDeess(cv, viz, peak.frequency.value, gr, maxCut);
     }
   };
@@ -287,15 +290,15 @@ function makeDelay(){
   input.connect(dl); dl.connect(wet); wet.connect(output);   // delayed tap
   dl.connect(tone); tone.connect(fbGain); fbGain.connect(dl); // feedback loop, damped by the tone filter
   input.connect(dry); dry.connect(output);                   // dry path
-  const setMix=v=>{ wet.gain.value=v/100; dry.gain.value=1-v/100; };
+  const setMix=v=>{ setParamSmooth(wet.gain,v/100); setParamSmooth(dry.gain,1-v/100); };
   const C=343; // speed of sound (m/s) for ms↔meter conversion
   let unit='ms', cv=null, bpmOut=null;
-  const timeCtrl=ctrl('Time',5,2000,1,320, v=> unit==='ms'? f.ms(v) : (v/1000*C).toFixed(2)+' m', v=>dl.delayTime.value=v/1000);
+  const timeCtrl=ctrl('Time',5,2000,1,320, v=> unit==='ms'? f.ms(v) : (v/1000*C).toFixed(2)+' m', v=>setParamSmooth(dl.delayTime,v/1000));
   const fx={type:'delay', title:'Delay', input, output,
     controls:[
       timeCtrl,
-      ctrl('Feedback',0,95,1,35, f.pct, v=>fbGain.gain.value=v/100),
-      ctrl('High cut',500,18000,10,12000, f.hz, v=>tone.frequency.value=v),
+      ctrl('Feedback',0,95,1,35, f.pct, v=>setParamSmooth(fbGain.gain,v/100)),
+      ctrl('High cut',500,18000,10,12000, f.hz, v=>setParamSmooth(tone.frequency,v)),
       ctrl('Mix',0,100,1,30, f.pct, setMix),
     ],
     buildBody(el){
@@ -337,10 +340,18 @@ function makeDelay(){
 function makeReverb(){
   const input=ctx.createGain(), output=ctx.createGain();
   const convA=ctx.createConvolver(), convB=ctx.createConvolver(), wet=ctx.createGain(), dry=ctx.createGain(), pre=ctx.createDelay(.5);
+  // The generated IR has controlled energy, so do not let browser normalization alter
+  // level or tone whenever its duration/diffusion changes.
+  convA.normalize=false; convB.normalize=false;
   const gA=ctx.createGain(), gB=ctx.createGain(); gA.gain.value=1; gB.gain.value=0; let active='A';   // two IRs crossfaded so changes don't reset the tail
   // wet tone: low cut (HPF) + high cut (LPF) shape the tail before the width stage
   const loCut=ctx.createBiquadFilter(); loCut.type='highpass'; loCut.frequency.value=20; loCut.Q.value=0.7;
   const hiCut=ctx.createBiquadFilter(); hiCut.type='lowpass';  hiCut.frequency.value=20000; hiCut.Q.value=0.7;
+  // Disconnected twins keep the displayed response at the selected target while the
+  // audible filters glide there over a short click-free AudioParam ramp.
+  const vizLoCut=ctx.createBiquadFilter(), vizHiCut=ctx.createBiquadFilter();
+  vizLoCut.type='highpass'; vizLoCut.frequency.value=20; vizLoCut.Q.value=.7;
+  vizHiCut.type='lowpass'; vizHiCut.frequency.value=20000; vizHiCut.Q.value=.7;
   // stereo width on the wet (mid/side), like the imager
   const wsplit=ctx.createChannelSplitter(2), wmerge=ctx.createChannelMerger(2);
   const wmid=ctx.createGain(); wmid.gain.value=0.5;
@@ -359,52 +370,64 @@ function makeReverb(){
   input.connect(dry); dry.connect(output);
   const BUILDMAX=0.12; // s — onset build-up time at Build-up = 100%
   const buildTime=b=>(b/100)*BUILDMAX;
-  // diffusion = reflection density via velvet noise: high % packs many reflections per second
-  // (smooth wash), low % spaces them out so you hear discrete, grainy early echoes.
+  // Diffusion is reflection density via deterministic velvet noise: high % packs many
+  // reflections per second, low % spaces them out. A stable hash keeps the room character
+  // repeatable across every regeneration.
+  const noise=(cell,ch,salt=0)=>{
+    let x=(cell*0x9e3779b1+ch*0x85ebca6b+salt*0xc2b2ae35+0x27d4eb2d)>>>0;
+    x^=x>>>16; x=Math.imul(x,0x7feb352d); x^=x>>>15; x=Math.imul(x,0x846ca68b); x^=x>>>16;
+    return (x>>>0)/4294967296;
+  };
   const genIR=(secs,decay,buildP,diffP,damp)=>{
     const rate=ctx.sampleRate, len=Math.max(1,Math.floor(secs*rate)), build=Math.max(1,Math.floor(buildTime(buildP)*rate));
     const buf=ctx.createBuffer(2,len,rate), dAmt=damp/100;
     const Tmax=Math.max(2,Math.round(rate*0.012));                          // sparsest grid ≈ 12 ms between reflections
     const Td=Math.max(1,Math.round(Math.pow(Tmax,1-diffP/100))), amp=Math.sqrt(Td);  // grid spacing: 1 (dense) .. Tmax (sparse)
-    for(let ch=0;ch<2;ch++){ const d=buf.getChannelData(ch); let lp=0;
-      for(let cell=0; cell*Td<len; cell++){ const pos=cell*Td + (Td>1?Math.floor(Math.random()*Td):0); if(pos<len) d[pos]=(Math.random()<0.5?-1:1)*amp; }  // one random reflection per grid cell
-      for(let i=0;i<len;i++){ const t=i/len, coef=1-dAmt*t;    // HF damp: one-pole LP whose cutoff falls over the tail (highs die first)
-        lp += (d[i]-lp)*coef;
-        const bu=Math.min(1,i/build); d[i]= lp*Math.pow(1-t,decay)*bu; } }
+    for(let ch=0;ch<2;ch++){ const d=buf.getChannelData(ch); let lp=0, energy=0;
+      for(let cell=0; cell*Td<len; cell++){ const pos=cell*Td + (Td>1?Math.floor(noise(cell,ch)*Td):0); if(pos<len) d[pos]=(noise(cell,ch,1)<.5?-1:1)*amp; }
+      for(let i=0;i<len;i++){
+        const t=i/rate, progress=i/Math.max(1,len-1);
+        let v=d[i];
+        if(dAmt){ const cutoff=18000*Math.pow(1500/18000,dAmt*progress), a=1-Math.exp(-2*Math.PI*cutoff/rate); lp+=(v-lp)*a; v=lp; }
+        const bu=Math.min(1,i/build), tail=Math.pow(10,-3*Math.pow(t/secs,decay)); // -60 dB at T60
+        d[i]=v*bu*tail; energy+=d[i]*d[i];
+      }
+      const scale=Math.sqrt(.5/Math.max(energy,1e-12));
+      for(let i=0;i<len;i++) d[i]*=scale;
+    }
     const idle = active==='A'?convB:convA, idleG = active==='A'?gB:gA, actG = active==='A'?gA:gB;
     idle.buffer = buf;
-    const t=ctx.currentTime, X=0.06;                          // 60 ms crossfade to the new IR (old tail rings through it)
-    idleG.gain.cancelScheduledValues(t); actG.gain.cancelScheduledValues(t);
-    idleG.gain.setValueAtTime(idleG.gain.value, t); idleG.gain.linearRampToValueAtTime(1, t+X);
-    actG.gain.setValueAtTime(actG.gain.value, t);  actG.gain.linearRampToValueAtTime(0, t+X);
+    const X=0.06;                                              // 60 ms crossfade to the new IR (old tail rings through it)
+    setParamSmooth(idleG.gain,1,X); setParamSmooth(actG.gain,0,X);
     active = active==='A'?'B':'A';
   };
-  let secs=2.2, decay=3, bld=30, dif=70, damp=0;   // bld chosen so the default onset matches the prior reverb; HF damp off
+  let secs=2.2, decay=3, bld=30, dif=70, damp=0;   // T60, tail curve, build-up, diffusion, HF damp
   genIR(secs,decay,bld,dif,damp);
   // equal-power crossfade: the wet tail is decorrelated from dry, so power adds as √(a²+b²) — a linear
   // blend would drop the level (≈−3 dB mid-mix). sin/cos keeps perceived level ~constant.
-  const setMix=v=>{ const x=v/100*Math.PI/2; wet.gain.value=Math.sin(x); dry.gain.value=Math.cos(x); };
+  const setMix=v=>{ const x=v/100*Math.PI/2; setParamSmooth(wet.gain,Math.sin(x)); setParamSmooth(dry.gain,Math.cos(x)); };
   setMix(28);
   // named controls so presets can drive them
-  const cDec=ctrl('Decay',0.2,6,.1,secs, f.s, v=>{secs=v;}, v=>genIR(secs,decay,bld,dif,damp));
-  const cDmp=ctrl('Decay curve',1,8,.1,decay, v=>v.toFixed(1), v=>{decay=v;}, v=>genIR(secs,decay,bld,dif,damp));
+  const cDec=ctrl('T60',0.2,6,.1,secs, f.s, v=>{secs=v;}, v=>genIR(secs,decay,bld,dif,damp));
+  const cDmp=ctrl('Tail curve',1,8,.1,decay, v=>v.toFixed(1), v=>{decay=v;}, v=>genIR(secs,decay,bld,dif,damp));
   const cHFD=ctrl('HF Damp',0,100,1,damp, f.pct, v=>{damp=v;}, v=>genIR(secs,decay,bld,dif,damp));   // highs decay faster (baked into IR)
   const cBld=ctrl('Build-up',0,100,1,bld, f.pct, v=>{bld=v;}, v=>genIR(secs,decay,bld,dif,damp));     // onset ramp time (higher = slower swell)
   const cDif=ctrl('Diffusion',0,100,1,dif, f.pct, v=>{dif=v;}, v=>genIR(secs,decay,bld,dif,damp));     // reflection density (higher = smoother)
-  const cPre=ctrl('Pre-delay',0,200,1,15, f.ms, v=>pre.delayTime.value=v/1000);
-  const cLoC=ctrl('Low cut',20,500,1,20, v=> v<=20?'off':f.hz(v), v=>loCut.frequency.value=v);
-  const cHiC=ctrl('High cut',2000,20000,10,20000, v=> v>=20000?'off':f.hz(v), v=>hiCut.frequency.value=v);
-  const cWid=ctrl('Width',0,200,1,100, f.pct, v=>wsideW.gain.value=v/100);
+  const cPre=ctrl('Pre-delay',0,200,1,15, f.ms, v=>setParamSmooth(pre.delayTime,v/1000));
+  const cLoC=ctrl('Low cut',20,500,1,20, v=> v<=20?'off':f.hz(v), v=>{ setParamSmooth(loCut.frequency,v); vizLoCut.frequency.value=v; });
+  const cHiC=ctrl('High cut',2000,20000,10,20000, v=> v>=20000?'off':f.hz(v), v=>{ setParamSmooth(hiCut.frequency,v); vizHiCut.frequency.value=v; });
+  const cWid=ctrl('Width',0,200,1,100, f.pct, v=>setParamSmooth(wsideW.gain,v/100));
   const cMix=ctrl('Mix',0,100,1,28, f.pct, setMix);
-  const PRESETS=[   // name, decay, decay-curve, build-up, pre, mix, diffusion
-    ['Ambience', 0.5, 5.0, 65,  3, 16, 55],
-    ['Room',     0.9, 4.0, 40,  8, 22, 70],
-    ['Plate',    1.8, 1.6,  8,  4, 30, 96],
-    ['Hall',     2.8, 2.6, 22, 24, 30, 85],
-    ['Cathedral',5.2, 2.2, 30, 45, 36, 80],
+  const PRESETS=[
+    {name:'Ambience',  t60:.5, tail:5.0, damp:25, build:65, diffusion:55, pre:3,  low:20,  high:18000, width:100, mix:16},
+    {name:'Room',      t60:.9, tail:4.0, damp:30, build:40, diffusion:70, pre:8,  low:70,  high:16000, width:100, mix:22},
+    {name:'Plate',     t60:1.8,tail:1.6, damp:15, build:8,  diffusion:96, pre:4,  low:120, high:14000, width:120, mix:30},
+    {name:'Hall',      t60:2.8,tail:2.6, damp:45, build:22, diffusion:85, pre:24, low:50,  high:12000, width:130, mix:30},
+    {name:'Cathedral', t60:5.2,tail:2.2, damp:65, build:30, diffusion:80, pre:45, low:45,  high:9000,  width:150, mix:36},
   ];
   const applyPreset=p=>{
-    setCtrl(cDec,p[1]); setCtrl(cDmp,p[2]); setCtrl(cBld,p[3]); setCtrl(cPre,p[4]); setCtrl(cMix,p[5]); setCtrl(cDif,p[6]);
+    setCtrl(cDec,p.t60); setCtrl(cDmp,p.tail); setCtrl(cHFD,p.damp); setCtrl(cBld,p.build); setCtrl(cDif,p.diffusion);
+    setCtrl(cPre,p.pre); setCtrl(cLoC,p.low); setCtrl(cHiC,p.high); setCtrl(cWid,p.width); setCtrl(cMix,p.mix);
     genIR(secs,decay,bld,dif,damp);     // one regen after all values are set
     if(!playing) drawAll();
   };
@@ -414,11 +437,11 @@ function makeReverb(){
     buildBody(el){
       const bar=document.createElement('div'); bar.className='eqbar'; bar.style.flexWrap='wrap';
       const lbl=document.createElement('span'); lbl.className='lbl'; lbl.textContent='Presets'; bar.appendChild(lbl);
-      PRESETS.forEach(p=>{ const b=document.createElement('button'); b.className='bandbtn'; b.textContent=p[0]; b.onclick=()=>applyPreset(p); bar.appendChild(b); });
+      PRESETS.forEach(p=>{ const b=document.createElement('button'); b.className='bandbtn'; b.textContent=p.name; b.onclick=()=>applyPreset(p); bar.appendChild(b); });
       el.appendChild(bar);
-      const tlbl=document.createElement('div'); tlbl.className='sub'; tlbl.style.margin='10px 0 4px'; tlbl.textContent='Decay envelope — build-up · decay · diffusion texture'; el.appendChild(tlbl);
+      const tlbl=document.createElement('div'); tlbl.className='sub'; tlbl.style.margin='10px 0 4px'; tlbl.textContent='T60 envelope — build-up · tail curve · diffusion texture'; el.appendChild(tlbl);
       cv=document.createElement('canvas'); cv.width=600; cv.height=120; el.appendChild(cv);
-      const flbl=document.createElement('div'); flbl.className='sub'; flbl.style.margin='10px 0 4px'; flbl.textContent='Wet tone — low/high cut · HF damp'; el.appendChild(flbl);
+      const flbl=document.createElement('div'); flbl.className='sub'; flbl.style.margin='10px 0 4px'; flbl.textContent='Wet tone — low/high cut · HF Damp'; el.appendChild(flbl);
       cv2=document.createElement('canvas'); cv2.width=600; cv2.height=110; el.appendChild(cv2);
       const wlbl=document.createElement('div'); wlbl.className='sub'; wlbl.style.margin='10px 0 4px'; wlbl.textContent='Stereo width'; el.appendChild(wlbl);
       cv3=document.createElement('canvas'); cv3.width=600; cv3.height=30; el.appendChild(cv3);
@@ -428,7 +451,7 @@ function makeReverb(){
     },
     frame(){
       if(cv) drawReverb(cv, pre.delayTime.value, secs, decay, buildTime(bld), dif);
-      if(cv2) drawReverbFreq(cv2, loCut, hiCut, damp);
+      if(cv2) drawReverbFreq(cv2, vizLoCut, vizHiCut, damp);
       if(cv3) drawReverbWidth(cv3, wsideW.gain.value*100);
     }
   };
@@ -448,16 +471,16 @@ function makeUtil(){
   let inv=false, mono=false;
   const fx={type:'util', title:'Gain / Pan', input, output,
     controls:[
-      ctrl('Gain',-36,12,.5,0, f.db, v=>input.gain.value=Math.pow(10,v/20)),
-      ctrl('Pan',-1,1,.01,0, f.pan, v=>pan.pan.value=v),
+      ctrl('Gain',-36,12,.5,0, f.db, v=>setParamSmooth(input.gain,Math.pow(10,v/20))),
+      ctrl('Pan',-1,1,.01,0, f.pan, v=>setParamSmooth(pan.pan,v)),
     ],
     buildBody(el){
       const bar=document.createElement('div'); bar.className='eqbar';
       const mk=(label,on,fn,title)=>{ const b=document.createElement('button'); b.className='bandbtn'+(on?' on':''); b.textContent=label; if(title)b.title=title;
         b.onclick=()=>b.classList.toggle('on',fn()); return b; };
       bar.append(
-        mk('∅ Polarity', inv, ()=>{ inv=!inv; pol.gain.value=inv?-1:1; return inv; }, 'Invert phase (180°)'),
-        mk('Mono', mono, ()=>{ mono=!mono; stereoG.gain.value=mono?0:1; monoG.gain.value=mono?1:0; return mono; }, 'Sum L+R to mono')
+        mk('∅ Polarity', inv, ()=>{ inv=!inv; setParamSmooth(pol.gain,inv?-1:1); return inv; }, 'Invert phase (180°)'),
+        mk('Mono', mono, ()=>{ mono=!mono; setParamSmooth(stereoG.gain,mono?0:1); setParamSmooth(monoG.gain,mono?1:0); return mono; }, 'Sum L+R to mono')
       );
       el.appendChild(bar);
       const grid=document.createElement('div'); grid.className='grid'; grid.style.marginTop='12px';
@@ -479,8 +502,8 @@ function makeGEQ(FREQS,Q,title,type){
   FREQS.forEach(fr=>{ const n=ctx.createBiquadFilter(); n.type='peaking'; n.frequency.value=fr; n.Q.value=Q; n.gain.value=0; prev.connect(n); prev=n; nodes.push(n); });
   prev.connect(output);
   const compact=FREQS.length>16;
-  const bands=FREQS.map((fr,i)=>({fr, node:nodes[i], c:ctrl('',-12,12,.5,0, f.db, v=>nodes[i].gain.value=v)}));
-  const outTrim=ctrl('Output',-12,12,.5,0, f.db, v=>output.gain.value=Math.pow(10,v/20));   // overall trim to offset boosts
+  const bands=FREQS.map((fr,i)=>({fr, node:nodes[i], c:ctrl('',-12,12,.5,0, f.db, v=>setParamSmooth(nodes[i].gain,v))}));
+  const outTrim=ctrl('Output',-12,12,.5,0, f.db, v=>setParamSmooth(output.gain,Math.pow(10,v/20)));   // overall trim to offset boosts
   let cv=null;
   const fx={type, title, input, output,
     controls: [...bands.map(b=>b.c), outTrim],
@@ -496,7 +519,7 @@ function makeGEQ(FREQS,Q,title,type){
         const col=document.createElement('div'); col.className='geqband';
         const val=document.createElement('div'); val.className='geqval'; if(compact) val.style.display='none'; val.textContent=(b.c.value>0?'+':'')+b.c.value;
         const inp=document.createElement('input'); inp.type='range'; inp.className='vert'+(compact?' c':''); inp.min=-12; inp.max=12; inp.step=.5; inp.value=b.c.value; inp.title=geqLab(b.fr)+' Hz';
-        const set=v=>{ b.c.value=v; b.node.gain.value=v; if(!compact) val.textContent=(v>0?'+':'')+v; if(!playing)drawAll(); };
+        const set=v=>{ b.c.value=v; setParamSmooth(b.node.gain,v); if(!compact) val.textContent=(v>0?'+':'')+v; if(!playing)drawAll(); };
         inp.addEventListener('input',()=>set(parseFloat(inp.value)));
         inp.addEventListener('dblclick',()=>{ inp.value=0; set(0); });
         const lab=document.createElement('div'); lab.className='geqlab'; lab.textContent=(!compact||GEQ_ANCHOR.has(b.fr))?geqLab(b.fr):'';
@@ -505,7 +528,7 @@ function makeGEQ(FREQS,Q,title,type){
       el.appendChild(row);
       const orow=document.createElement('div'); orow.className='grid'; orow.style.marginTop='10px';
       orow.appendChild(buildControl(outTrim)); el.appendChild(orow);
-      flat.onclick=()=>{ bands.forEach((b,i)=>{ b.c.value=0; b.node.gain.value=0; els[i].inp.value=0; if(!compact) els[i].val.textContent='0'; }); if(!playing)drawAll(); };
+      flat.onclick=()=>{ bands.forEach((b,i)=>{ b.c.value=0; setParamSmooth(b.node.gain,0); els[i].inp.value=0; if(!compact) els[i].val.textContent='0'; }); if(!playing)drawAll(); };
     },
     frame(){ if(cv) drawGEQ(cv,nodes); }
   };
@@ -614,7 +637,8 @@ function makeRTA(){
 }
 
 function makeLimiter(){
-  // brickwall-style limiter: fast compressor with hard knee + high ratio. place last to catch peaks.
+  // Native peak-safety compressor: useful for illustrating gain reduction, but it has
+  // neither an exposed look-ahead path nor true-peak detection, so it is not a brickwall limiter.
   const input=ctx.createGain(), output=ctx.createGain();
   const lim=ctx.createDynamicsCompressor();
   lim.knee.value=0; lim.ratio.value=20; lim.attack.value=.002; lim.release.value=.12;
@@ -622,9 +646,8 @@ function makeLimiter(){
   const inGain=ctx.createGain();                    // drive level into the fixed ceiling (loudness)
   const inTap=ctx.createAnalyser(); inTap.fftSize=1024;
   input.connect(inGain); inGain.connect(inTap); inGain.connect(lim); lim.connect(autoComp); autoComp.connect(output);   // meter the driven level
-  // cancel the node's automatic makeup so the output truly stops at the ceiling — a brickwall limiter has no makeup
-  // (the ceiling is the ceiling, like pro gear). makeup depends on threshold/ratio/knee; ratio & knee are fixed here,
-  // so re-measure only when threshold moves. matches drawLimiter, which already plots the curve with no makeup.
+  // Cancel the node's automatic makeup so its output stays predictable. This does not
+  // turn the native compressor into a hard ceiling or a true-peak limiter.
   let calibT=null;
   const calibrate=()=>measureCompMakeup(lim.threshold.value,lim.ratio.value,lim.knee.value)
     .then(am=>autoComp.gain.setTargetAtTime(1/am, ctx.currentTime, .02)).catch(()=>{});
@@ -632,9 +655,9 @@ function makeLimiter(){
   let cv=null, bar=null, dbEl=null, inDb=-120, lastT=0;   // inDb = ballistic operating-point level
   const fx={type:'limiter', title:'Limiter', input, output, comp:lim,
     controls:[
-      ctrl('Gain',0,24,.5,0, f.db, v=>inGain.gain.value=Math.pow(10,v/20)),   // input drive into the ceiling
-      ctrl('Threshold',-24,0,.1,-0.3, f.db, v=>{lim.threshold.value=v; scheduleCalib();}),
-      ctrl('Release',10,500,1,120, f.ms, v=>lim.release.value=v/1000),
+      ctrl('Input',0,24,.5,0, f.db, v=>setParamSmooth(inGain.gain,Math.pow(10,v/20))),
+      ctrl('Threshold',-24,0,.1,-0.3, f.db, v=>{setParamSmooth(lim.threshold,v); scheduleCalib();}),
+      ctrl('Release',10,500,1,120, f.ms, v=>setParamSmooth(lim.release,v/1000)),
     ],
     buildBody(el){
       const row=document.createElement('div'); row.className='fxrow';
@@ -704,12 +727,12 @@ function dynEngine(knee, meterLabel){
     shaper.curve=sc;
   };
   buildCurve();
-  // "Release" sets the detector smoothing. Floor the cutoff at 1 Hz: a sub-Hz biquad on a
+  // Response sets the symmetric detector smoothing. Floor the cutoff at 1 Hz: a sub-Hz biquad on a
   // 44/48 kHz stream is ill-conditioned (slow DC drift) and so sluggish it latches near the
   // loud level — which is what used to drag the operating point up to the top-right corner.
   let relMs=25;
-  const setReact=ms=>{ relMs=ms; env.frequency.value=clamp(1000/(2*Math.PI*ms),1,500); };  // ms -> cutoff Hz
-  const setMix=v=>{ wet.gain.value=v/100; dry.gain.value=1-v/100; };
+  const setReact=ms=>{ relMs=ms; setParamSmooth(env.frequency,clamp(1000/(2*Math.PI*ms),1,500)); };  // ms -> cutoff Hz
+  const setMix=v=>{ setParamSmooth(wet.gain,v/100); setParamSmooth(dry.gain,1-v/100); };
   setReact(25); setMix(100);
 
   // operating-point follower: symmetric one-pole matching the biquad detector that drives the gain,
@@ -749,9 +772,9 @@ function makeGate(){
   let cv=null;
   const fx={type:'gate', title:'Noise Gate', input:e.input, output:e.output,
     controls:[
-      ctrl('Threshold',-80,0,.5,-45, f.db, e.setTh),
+      ctrl('Detector threshold',-80,0,.5,-45, f.db, e.setTh),
       ctrl('Range',-80,0,1,-60, f.db, e.setRange),      // depth of cut (−80 ≈ full mute)
-      ctrl('Attack/Release',2,160,1,15, f.ms, e.setReact),  // one symmetric detector smooths both ways (bound); capped at ~160 ms (1 Hz floor)
+      ctrl('Response',2,160,1,15, f.ms, e.setReact),  // one symmetric detector smooths both ways (bound); capped at ~160 ms (1 Hz floor)
     ],
     buildBody(el){
       const row=document.createElement('div'); row.className='fxrow';
@@ -777,10 +800,10 @@ function makeExpander(){
   let cv=null;
   const fx={type:'expander', title:'Expander', input:e.input, output:e.output,
     controls:[
-      ctrl('Threshold',-80,0,.5,-40, f.db, e.setTh),
+      ctrl('Detector threshold',-80,0,.5,-40, f.db, e.setTh),
       ctrl('Ratio',1,8,.1,2, f.x, e.setRatio),          // slope below threshold (gate ≈ 20:1)
       ctrl('Range',-60,0,1,-30, f.db, e.setRange),       // max downward expansion (depth)
-      ctrl('Attack/Release',2,160,1,60, f.ms, e.setReact),  // one symmetric detector smooths both ways (bound); capped at ~160 ms (1 Hz floor)
+      ctrl('Response',2,160,1,60, f.ms, e.setReact),  // one symmetric detector smooths both ways (bound); capped at ~160 ms (1 Hz floor)
     ],
     buildBody(el){
       const row=document.createElement('div'); row.className='fxrow';
@@ -830,9 +853,9 @@ function makeImager(){
   let cv=null, corrCv=null, corr=0, invL=false, invR=false;
   const fx={type:'imager', title:'Stereo Imager', input, output,
     controls:[
-      ctrl('Width',0,200,1,100, f.pct, v=>sideW.gain.value=v/100),
-      ctrl('Bass mono',20,500,1,20, v=> v<=20?'off':f.hz(v), v=>sideHP.frequency.value=v),   // mono below this freq
-      ctrl('Balance',-1,1,.01,0, f.pan, v=>{ Lbal.gain.value=v<=0?1:1-v; Rbal.gain.value=v>=0?1:1+v; }),
+      ctrl('Width',0,200,1,100, f.pct, v=>setParamSmooth(sideW.gain,v/100)),
+      ctrl('Bass mono',20,500,1,20, v=> v<=20?'off':f.hz(v), v=>setParamSmooth(sideHP.frequency,v)),   // mono below this freq
+      ctrl('Balance',-1,1,.01,0, f.pan, v=>{ setParamSmooth(Lbal.gain,v<=0?1:1-v); setParamSmooth(Rbal.gain,v>=0?1:1+v); }),
     ],
     buildBody(el){
       const row=document.createElement('div'); row.className='fxrow';
@@ -844,8 +867,8 @@ function makeImager(){
       const plbl=document.createElement('span'); plbl.className='lbl'; plbl.textContent='Polarity'; pbar.appendChild(plbl);
       const mk=(label,fn,title)=>{ const b=document.createElement('button'); b.className='bandbtn'; b.textContent=label; b.title=title; b.onclick=()=>b.classList.toggle('on',fn()); return b; };
       pbar.append(
-        mk('∅ L', ()=>{ invL=!invL; polL.gain.value=invL?-1:1; return invL; }, 'Invert left channel phase'),
-        mk('∅ R', ()=>{ invR=!invR; polR.gain.value=invR?-1:1; return invR; }, 'Invert right channel phase'));
+        mk('∅ L', ()=>{ invL=!invL; setParamSmooth(polL.gain,invL?-1:1); return invL; }, 'Invert left channel phase'),
+        mk('∅ R', ()=>{ invR=!invR; setParamSmooth(polR.gain,invR?-1:1); return invR; }, 'Invert right channel phase'));
       right.appendChild(pbar);
       const grid=document.createElement('div'); grid.className='grid'; grid.style.marginTop='10px';
       fx.controls.forEach(c=>grid.appendChild(buildControl(c)));
@@ -890,17 +913,19 @@ function wsOversampleLatency(){
 }
 
 function makeSaturator(){
-  // waveshaper drive — the curve we DRAW is the exact curve the audio passes through.
+  // Waveshaper drive — the curve shows the exact nonlinear transfer before a gentle
+  // post-shaper DC blocker, which prevents biased saturation from shifting headroom.
   // 'bias' shifts the input before shaping (adds even harmonics); its DC is subtracted so the
   // output isn't just offset. modes pick the shaping character (smooth / clip / foldback).
   const input=ctx.createGain(), output=ctx.createGain();
   const shaper=ctx.createWaveShaper(); shaper.oversample='4x';
+  const dcBlock=ctx.createBiquadFilter(); dcBlock.type='highpass'; dcBlock.frequency.value=12; dcBlock.Q.value=.707;
   const post=ctx.createGain();                  // output trim / makeup
   const wet=ctx.createGain(), dry=ctx.createGain();
-  input.connect(shaper); shaper.connect(post); post.connect(wet); wet.connect(output);
+  input.connect(shaper); shaper.connect(dcBlock); dcBlock.connect(post); post.connect(wet); wet.connect(output);
   const dryDelay=ctx.createDelay(0.05);                 // delays dry to match the shaper's 4x-oversampling latency (kills the wet/dry comb on Mix)
   input.connect(dry); dry.connect(dryDelay); dryDelay.connect(output);
-  wsOversampleLatency().then(t=>{ dryDelay.delayTime.value=t; });
+  wsOversampleLatency().then(t=>{ setParamSmooth(dryDelay.delayTime,t,.02); });
   const inTap=ctx.createAnalyser(); inTap.fftSize=1024; input.connect(inTap);                 // input peak -> exercised range
   const harm=ctx.createAnalyser(); harm.fftSize=4096; harm.smoothingTimeConstant=.6; post.connect(harm);  // harmonic content (off internal node)
   const inBuf=new Float32Array(inTap.fftSize), harmBuf=new Float32Array(harm.frequencyBinCount);
@@ -928,7 +953,7 @@ function makeSaturator(){
     shaper.curve=curve;
   };
   buildCurve();
-  const setMix=v=>{ wet.gain.value=v/100; dry.gain.value=1-v/100; };
+  const setMix=v=>{ setParamSmooth(wet.gain,v/100); setParamSmooth(dry.gain,1-v/100); };
   setMix(100);
 
   let cv=null, hcv=null;
@@ -937,7 +962,7 @@ function makeSaturator(){
       ctrl('Drive',0,48,.5,drive, f.db, v=>{drive=v; buildCurve();}),
       ctrl('Bias',-100,100,1,0, f.pct, v=>{bias=v/100*0.9; buildCurve();}),
       ctrl('Mix',0,100,1,100, f.pct, setMix),
-      ctrl('Output',-24,12,.5,0, f.db, v=>post.gain.value=Math.pow(10,v/20)),   // manual trim on top of the auto-gain
+      ctrl('Output',-24,12,.5,0, f.db, v=>setParamSmooth(post.gain,Math.pow(10,v/20))),   // manual trim on top of the auto-gain
     ],
     buildBody(el){
       const bar=document.createElement('div'); bar.className='eqbar';
@@ -982,9 +1007,9 @@ function makeMod(){
   const fMerge=ctx.createChannelMerger(2); dL.connect(fMerge,0,0); dR.connect(fMerge,0,1);
   const fWet=ctx.createGain(), fSel=ctx.createGain(); fSel.gain.value=1;
   fMerge.connect(fWet); fWet.connect(fSel); fSel.connect(output);
-  const fLfo=ctx.createOscillator(); fLfo.type='sine';
+  const fLfoL=ctx.createOscillator(), fLfoR=ctx.createOscillator(); fLfoL.type='sine'; fLfoR.type='sine';
   const fGainL=ctx.createGain(), fGainR=ctx.createGain();
-  fLfo.connect(fGainL); fLfo.connect(fGainR); fGainL.connect(dL.delayTime); fGainR.connect(dR.delayTime); fLfo.start();
+  fLfoL.connect(fGainL); fLfoR.connect(fGainR); fGainL.connect(dL.delayTime); fGainR.connect(dR.delayTime); fLfoL.start(); fLfoR.start();
 
   // ---- phaser: per-channel allpass cascade ----
   const pInL=ctx.createGain(), pInR=ctx.createGain();
@@ -999,24 +1024,26 @@ function makeMod(){
   pMerge.connect(pWet); pWet.connect(pSel); pSel.connect(output);
   const pFbL=ctx.createGain(), pFbR=ctx.createGain(); pFbL.gain.value=0; pFbR.gain.value=0;
   pl.connect(pFbL); pFbL.connect(apsL[0]); pr.connect(pFbR); pFbR.connect(apsR[0]);
-  const pLfo=ctx.createOscillator(); pLfo.type='sine';
+  const pLfoL=ctx.createOscillator(), pLfoR=ctx.createOscillator(); pLfoL.type='sine'; pLfoR.type='sine';
   const pGainL=ctx.createGain(), pGainR=ctx.createGain();
-  pLfo.connect(pGainL); pLfo.connect(pGainR); apsL.forEach(a=>pGainL.connect(a.frequency)); apsR.forEach(a=>pGainR.connect(a.frequency)); pLfo.start();
+  pLfoL.connect(pGainL); pLfoR.connect(pGainR); apsL.forEach(a=>pGainL.connect(a.frequency)); apsR.forEach(a=>pGainR.connect(a.frequency)); pLfoL.start(); pLfoR.start();
 
   let mode='flanger', rate=0.4, depth=60, fb=30, mix=50, spread=0, manual=40;
   const fBaseSec=()=> (mode==='chorus'? 10+manual/100*20 : 3.5+manual/100*6)/1000;   // base delay (kept > swing so it never underflows 0)
-  const pBaseHz =()=> 600+manual/100*1800;                                           // allpass centre
-  const applyDepth=()=>{ const fm=depth/100*FMOD, pm=depth/100*PMOD, sf=1-2*(spread/100);   // R factor: +1 mono -> -1 anti-phase
-    fGainL.gain.value=fm; fGainR.gain.value=fm*sf; pGainL.gain.value=pm; pGainR.gain.value=pm*sf; };
-  const applyRate =()=>{ fLfo.frequency.value=rate; pLfo.frequency.value=rate; };
-  const applyFb   =()=>{ const g=(mode==='chorus'?0:fb/100*0.9); fbL.gain.value=g; fbR.gain.value=g; pFbL.gain.value=g; pFbR.gain.value=g; };  // chorus is feedback-free
-  const applyMix  =()=>{ fWet.gain.value=mix/100; pWet.gain.value=mix/100; dry.gain.value=1-mix/100; };
-  const applyManual=()=>{ if(mode==='phaser'){ const f0=pBaseHz(); apsL.forEach(a=>a.frequency.value=f0); apsR.forEach(a=>a.frequency.value=f0); }
-    else { const b=fBaseSec(); dL.delayTime.value=b; dR.delayTime.value=b; } };
+  const pBaseHz =()=> 900+manual/100*1700;                                           // never lets the LFO drive an allpass centre below 0 Hz
+  const setPhase=(osc,phase)=>{ const real=new Float32Array([0,Math.sin(phase)]), imag=new Float32Array([0,Math.cos(phase)]); osc.setPeriodicWave(ctx.createPeriodicWave(real,imag)); };
+  const applySpread=()=>{ const phaseOffset=spread/100*Math.PI; setPhase(fLfoR,phaseOffset); setPhase(pLfoR,phaseOffset); };
+  const applyDepth=()=>{ const fm=depth/100*FMOD, pm=depth/100*PMOD;
+    setParamSmooth(fGainL.gain,fm); setParamSmooth(fGainR.gain,fm); setParamSmooth(pGainL.gain,pm); setParamSmooth(pGainR.gain,pm); };
+  const applyRate =()=>{ [fLfoL,fLfoR,pLfoL,pLfoR].forEach(n=>setParamSmooth(n.frequency,rate)); };
+  const applyFb   =()=>{ const g=(mode==='chorus'?0:fb/100*0.9); [fbL,fbR,pFbL,pFbR].forEach(n=>setParamSmooth(n.gain,g)); };  // chorus is feedback-free
+  const applyMix  =()=>{ setParamSmooth(fWet.gain,mix/100); setParamSmooth(pWet.gain,mix/100); setParamSmooth(dry.gain,1-mix/100); };
+  const applyManual=()=>{ if(mode==='phaser'){ const f0=pBaseHz(); apsL.forEach(a=>setParamSmooth(a.frequency,f0)); apsR.forEach(a=>setParamSmooth(a.frequency,f0)); }
+    else { const b=fBaseSec(); setParamSmooth(dL.delayTime,b); setParamSmooth(dR.delayTime,b); } };
   const cFb=ctrl('Feedback',0,95,1,fb, f.pct, v=>{fb=v; applyFb();});
   const updateModeUI=()=>{ if(cFb._wrap){ const na=mode==='chorus'; cFb._wrap.style.opacity=na?0.4:1; if(cFb._input)cFb._input.disabled=na; } };  // Feedback N/A in chorus
-  const setMode=m=>{ mode=m; const fl=(m!=='phaser'); fSel.gain.value=fl?1:0; pSel.gain.value=fl?0:1; applyManual(); applyFb(); updateModeUI(); };
-  applyDepth(); applyRate(); applyFb(); applyMix(); applyManual();
+  const setMode=m=>{ mode=m; const fl=(m!=='phaser'); setParamSmooth(fSel.gain,fl?1:0); setParamSmooth(pSel.gain,fl?0:1); applyManual(); applyFb(); updateModeUI(); };
+  applyDepth(); applyRate(); applySpread(); applyFb(); applyMix(); applyManual();
 
   // viz phase integrator: mirrors the oscillators (the modulated AudioParam value can't be read back)
   let phase=0, lastT=0, cv=null;
@@ -1025,7 +1052,7 @@ function makeMod(){
       ctrl('Rate',0.05,6,.01,rate, v=>v.toFixed(2)+' Hz', v=>{rate=v; applyRate();}),
       ctrl('Depth',0,100,1,depth, f.pct, v=>{depth=v; applyDepth();}),
       ctrl('Manual',0,100,1,manual, f.pct, v=>{manual=v; applyManual();}),
-      ctrl('Spread',0,100,1,spread, f.pct, v=>{spread=v; applyDepth();}),
+      ctrl('Spread',0,100,1,spread, f.pct, v=>{spread=v; applySpread();}),
       cFb,
       ctrl('Mix',0,100,1,mix, f.pct, v=>{mix=v; applyMix();}),
     ],
@@ -1053,14 +1080,14 @@ function makeMod(){
   return fx;
 }
 
-// LUFS loudness meter (ITU-R BS.1770 / EBU R128 — approximate), all native: K-weighting via two
+// Loudness estimate (ITU-R BS.1770 / EBU R128-inspired), all native: K-weighting via two
 // biquads, per-channel mean-square from analysers, momentary (400 ms) + short-term (3 s) windows +
 // gated integrated. Pass-through (meter only). Short-term history scrolls right→left.
 function makeLoudness(){
   const input=ctx.createGain(), output=ctx.createGain();
   input.connect(output);                                                                           // pass-through
-  const hp=ctx.createBiquadFilter(); hp.type='highpass'; hp.frequency.value=38; hp.Q.value=0.5;    // RLB high-pass
-  const hs=ctx.createBiquadFilter(); hs.type='highshelf'; hs.frequency.value=1500; hs.gain.value=4;// K-weighting high-shelf
+  const hp=ctx.createBiquadFilter(); hp.type='highpass'; hp.frequency.value=38.135; hp.Q.value=.500327;    // RLB high-pass
+  const hs=ctx.createBiquadFilter(); hs.type='highshelf'; hs.frequency.value=1681.974; hs.Q.value=.707175; hs.gain.value=3.99984; // K-weighting high-shelf
   input.connect(hp); hp.connect(hs);
   const ksplit=ctx.createChannelSplitter(2); hs.connect(ksplit);
   const anL=ctx.createAnalyser(), anR=ctx.createAnalyser(); anL.fftSize=anR.fftSize=1024;
@@ -1081,7 +1108,7 @@ function makeLoudness(){
   };
   let cv=null;
   const fx={type:'lufs', title:'Loudness (LUFS)', input, output,
-    controls:[ ctrl('Target',-31,-9,1,-14, v=>v+' LUFS', v=>{target=v;}) ],
+    controls:[ ctrl('Reference',-31,-9,1,-14, v=>v+' LUFS', v=>{target=v;}) ],
     buildBody(el){
       const bar=document.createElement('div'); bar.className='eqbar';
       const lbl=document.createElement('span'); lbl.className='lbl'; lbl.textContent='Loudness'; bar.appendChild(lbl);

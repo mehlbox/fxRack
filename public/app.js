@@ -21,13 +21,18 @@ function addEffect(type){
   const fx=FACTORY[type]();
   fx.id=nextId++; fx.bypass=false;
   fx.controls.forEach(c=>c.apply(c.value));   // initialise node values
+  initEffectRouting(fx);
   effects.push(fx);
   renderChain(); rebuild();
 }
-function removeEffect(id){ const i=effects.findIndex(e=>e.id===id); if(i<0)return; effects.splice(i,1); renderChain(); rebuild(); }
+function removeEffect(id){
+  const fx=effects.find(e=>e.id===id); if(!fx)return;
+  setEffectBypass(fx,true);
+  setTimeout(()=>{ const i=effects.indexOf(fx); if(i<0)return; effects.splice(i,1); renderChain(); rebuild(); },16);
+}
 function moveEffect(id,dir){ const i=effects.findIndex(e=>e.id===id); const j=i+dir;
   if(j<0||j>=effects.length)return; [effects[i],effects[j]]=[effects[j],effects[i]]; renderChain(); rebuild(); }
-function toggleBypass(id){ const e=effects.find(x=>x.id===id); if(e){e.bypass=!e.bypass; renderChain(); rebuild();} }
+function toggleBypass(id){ const e=effects.find(x=>x.id===id); if(e){setEffectBypass(e,!e.bypass); renderChain();} }
 
 function renderChain(){
   updatePalette();                   // grey out palette buttons that are at their limit
@@ -126,7 +131,8 @@ async function loadFile(file){
     const buf=await ctx.decodeAudioData(await file.arrayBuffer());
     if(playing)stop();
     buffer=buf; startOffset=0;
-    fi.innerHTML='<span class="filename">'+esc(file.name)+'</span> · '+buf.numberOfChannels+' ch · '+buf.sampleRate.toLocaleString()+' Hz · '+fmtT(buf.duration);
+    const layout=buf.numberOfChannels===2?'stereo':(buf.numberOfChannels===1?'mono → stereo':'multi-channel → stereo');
+    fi.innerHTML='<span class="filename">'+esc(file.name)+'</span> · '+buf.numberOfChannels+' ch ('+layout+') · '+buf.sampleRate.toLocaleString()+' Hz · '+fmtT(buf.duration);
     ['play','stop','seek'].forEach(id=>$(id).disabled=false);
     updateSeek(0); drawAll();
   }catch(err){ fi.innerHTML='<span style="color:var(--bad)">Could not decode this file.</span> '+esc(String(err.message||err)); }
@@ -153,7 +159,11 @@ function updatePalette(){
     b.title=atType?('Limit reached — max '+MAX_PER_TYPE+' of this effect')
                   :(full?('Chain is full — max '+MAX_TOTAL+' effects'):''); });
 }
-$('clear').onclick=()=>{ effects.length=0; renderChain(); rebuild(); };
+$('clear').onclick=()=>{
+  const clearing=effects.slice();
+  clearing.forEach(e=>setEffectBypass(e,true));
+  setTimeout(()=>{ for(const e of clearing){ const i=effects.indexOf(e); if(i>=0)effects.splice(i,1); } renderChain(); rebuild(); },16);
+};
 
 // file
 $('drop').onclick=()=>$('file').click();
