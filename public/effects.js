@@ -1,5 +1,13 @@
 "use strict";
 
+// Rectified-mean → peak calibration. Lowpassing |x| yields the average of the rectified
+// signal (2/π·peak for a sine); scaling by π/2 restores the peak, so detector thresholds
+// read in true peak dBFS for tonal/in-band content. Shared by the dynamics engine (gate /
+// expander) and the de-esser so their thresholds are calibrated consistently. The detector
+// is still an averaging type, so broadband/percussive material reads below true peak by its
+// crest factor — expected behaviour for an RMS-style detector.
+const RECT2PEAK = Math.PI/2;
+
 // ============================================================ effect factories
 // each returns {type,title,input,output,controls,[buildBody(el)|mount(el)],[frame()]}
 function makeEQ(){
@@ -50,20 +58,23 @@ function makeEQ(){
   const applyPreset=p=>{
     bands.forEach((b,i)=>{ const s=p.b[i];
       b.mode=s[0]; b.enabled=!!s[4];
-      b.freq=s[1]; b.fc.value=s[1];
-      b.gain=s[2]; b.gc.value=s[2];
-      b.q=s[3];    b.qc.value=s[3];
+      b.freq=clamp(s[1],b.fc.min,b.fc.max); b.fc.value=b.freq;   // clamp to each band's range so the slider can't desync from the node
+      b.gain=clamp(s[2],b.gc.min,b.gc.max); b.gc.value=b.gain;
+      b.q   =clamp(s[3],b.qc.min,b.qc.max); b.qc.value=b.q;
       applyBand(b);
     });
-    renderChain();                 // rebuild card so band buttons / sliders / visibility match
+    // rebuild only THIS card's body (not the whole rack) so band buttons / sliders / visibility
+    // match — leaves every other card's canvas (e.g. the Spectrogram's scrolling history) intact
+    if(bodyEl){ bodyEl.innerHTML=''; fx.buildBody(bodyEl); }
     if(!playing) drawAll();
   };
 
   const outTrim=ctrl('Output',-12,12,.5,0, f.db, v=>setParamSmooth(output.gain,Math.pow(10,v/20)));   // overall trim to offset boosts
-  let cv=null;
+  let cv=null, bodyEl=null;
   const fx={type:'eq', title:'Parametric EQ', input, output, bands, rta, rtaOn:true,
     controls: [...bands.flatMap(b=>b.controls), outTrim],    // flattened, for init
     buildBody(el){
+      bodyEl=el;                 // remembered so applyPreset can re-render just this card
       const pbar=document.createElement('div'); pbar.className='eqbar'; pbar.style.flexWrap='wrap';
       const plbl=document.createElement('span'); plbl.className='lbl'; plbl.textContent='Presets'; pbar.appendChild(plbl);
       PRESETS.forEach(p=>{ const b=document.createElement('button'); b.className='bandbtn'; b.textContent=p.name; b.onclick=()=>applyPreset(p); pbar.appendChild(b); });
@@ -230,7 +241,7 @@ function makeDeess(){
   const bp=ctx.createBiquadFilter(); bp.type='bandpass'; bp.Q.value=1.6;
   const rect=ctx.createWaveShaper(); rect.oversample='none';
   const NR=2048, rc=new Float32Array(NR); for(let i=0;i<NR;i++) rc[i]=Math.abs(i/(NR-1)*2-1); rect.curve=rc;  // |x|
-  const det=ctx.createGain(); det.gain.value=2;               // rough mean->peak calibration
+  const det=ctx.createGain(); det.gain.value=RECT2PEAK;       // rectified-mean → peak (bandpass passband is unity-gain, so this calibrates the in-band level)
   const env=ctx.createBiquadFilter(); env.type='lowpass'; env.Q.value=0.6; env.frequency.value=20;  // ~8 ms envelope
   input.connect(bp); bp.connect(rect); rect.connect(det); det.connect(env);
 
@@ -703,7 +714,7 @@ function dynEngine(knee, meterLabel){
   const NR=2048, rc=new Float32Array(NR);
   for(let i=0;i<NR;i++) rc[i]=Math.abs(i/(NR-1)*2-1);          // |x| rectifier
   rect.curve=rc;
-  const det=ctx.createGain(); det.gain.value=1.5;              // rough mean->peak calibration
+  const det=ctx.createGain(); det.gain.value=RECT2PEAK;        // rectified-mean → peak, so the threshold reads in dBFS
   const env=ctx.createBiquadFilter(); env.type='lowpass'; env.Q.value=0.6;  // envelope smoother
   const shaper=ctx.createWaveShaper(); shaper.oversample='none';
   input.connect(rect); rect.connect(det); det.connect(env); env.connect(shaper); shaper.connect(vca.gain);
