@@ -21,9 +21,11 @@ let startCtxTime=0, startOffset=0, rafId=0;
 const effects=[];           // ordered chain
 let nextId=1;
 
-// "Precision mode" (the UI name) — AudioWorklet-backed, opt-in, default off. When on, the dynamics
-// effects build worklet graphs with sample-accurate ballistics; when off, they use the native-node
-// fallback. The module is loaded lazily the first time the mode is enabled (addModule is async + per-context).
+// "Precision mode" (the UI name) — AudioWorklet-backed. When on, the dynamics effects build worklet
+// graphs with sample-accurate ballistics; when off, they use the native-node fallback. The default is
+// decided at boot by a functional self-test (selftestWorklet): on where the DSP genuinely works, off
+// otherwise. A shared link's explicit setting always wins. The module is loaded lazily the first time
+// the mode is enabled (addModule is async + per-context).
 let workletMode=false, workletReady=false, workletLoadP=null;
 
 // The rack is deliberately a stereo processor. Web Audio up-mixes mono files and
@@ -88,6 +90,38 @@ function ensureWorklet(){
       .catch(err=>{ workletLoadP=null; console.error('AudioWorklet load failed',err); return false; });
   }
   return workletLoadP;
+}
+
+// Functional self-test for the AudioWorklet DSP. The live context is suspended until the first user
+// gesture, so a real "does it actually process audio" check has to run offline: render a full-scale
+// (0 dBFS) tone through the 'dynamics' compressor inside an OfflineAudioContext — which renders without
+// a gesture — and confirm the processor loaded, instantiated AND pulled the level down. Resolves true
+// only when the DSP genuinely works here; the boot uses it to decide whether Precision mode defaults on.
+async function selftestWorklet(){
+  const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if(typeof OAC!=='function') return false;
+  try{
+    const sr=48000, len=Math.round(sr*0.3);
+    const oc=new OAC(1,len,sr);
+    if(!oc.audioWorklet) return false;
+    await oc.audioWorklet.addModule('worklets.js');
+    const osc=oc.createOscillator(); osc.frequency.value=220;          // full-scale tone, peak ≈ 0 dBFS
+    const node=new AudioWorkletNode(oc,'dynamics',{
+      numberOfInputs:1, numberOfOutputs:1, outputChannelCount:[1],
+      channelCount:1, channelCountMode:'explicit', channelInterpretation:'speakers',
+      processorOptions:{ mode:'compressor', maxLookahead:0 } });
+    const P=node.parameters;
+    P.get('threshold').value=-40; P.get('ratio').value=20; P.get('knee').value=0;
+    P.get('attack').value=0.001;  P.get('release').value=0.05;
+    osc.connect(node); node.connect(oc.destination); osc.start();
+    const buf=await oc.startRendering();
+    const d=buf.getChannelData(0);
+    let pk=0;                                                          // peak over the settled back half
+    for(let i=len>>1;i<len;i++){ const v=d[i]; if(!Number.isFinite(v)) return false; const a=v<0?-v:v; if(a>pk)pk=a; }
+    // a -40 dB / 20:1 compressor must drag a 0 dBFS tone well down (≈ -38 dB) yet still pass signal —
+    // proves the module loaded, the node instantiated, and process() actually ran the DSP.
+    return pk>1e-5 && pk<0.5;
+  }catch(err){ console.warn('AudioWorklet self-test failed',err); return false; }
 }
 
 // Build the 'dynamics' worklet node and make it quack like the native dynamics nodes the rest of the

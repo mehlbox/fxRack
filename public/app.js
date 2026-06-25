@@ -398,6 +398,11 @@ setPlayBtn(false);            // swap the static ▶ glyph for the SVG icon
 (async()=>{
   let loaded=false;
   try{ loaded=await loadFromHash(); }catch(_){}
-  if(!loaded){ addEffect('eq'); addEffect('comp'); addEffect('limiter'); }
-  drawAll();
+  if(loaded){ drawAll(); return; }          // a shared link already chose its own Precision setting — respect it
+  addEffect('eq'); addEffect('comp'); addEffect('limiter');
+  drawAll();                                // paint the default rack immediately, off the self-test's critical path
+  // Self-test the AudioWorklet DSP; where it genuinely works, boot straight into Precision mode.
+  try{
+    if(await selftestWorklet() && await setWorkletMode(true)){ $('wkmode').checked=true; wkLabel(); drawAll(); }
+  }catch(_){}
 })();
