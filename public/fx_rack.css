@@ -60,9 +60,14 @@
   /* inline SVG glyphs (power / play / pause) — monochrome & consistent on every platform */
   .i{width:1em; height:1em; display:inline-block; vertical-align:-0.13em; flex:none}
   .i.pw{width:1.15em; height:1.15em; vertical-align:-0.18em}
+  /* Audio Player sub-sections: source (file+demo) and transport (timeline+buttons) each boxed for visual grouping */
+  .pgroup{border:1px solid var(--line); border-radius:10px; padding:11px 12px; margin-top:12px; display:flex; flex-direction:column; gap:10px}
+  .pgroup .demos, .pgroup .seek{margin-top:0}
   .seek{display:flex; align-items:center; gap:12px; margin-top:14px}
   .seek input{flex:1; accent-color:var(--accent)}
+  /* time moved out of the seek row into the transport button row so the timeline runs full width for fine seeking */
   .time{color:var(--muted); font-variant-numeric:tabular-nums; font-size:12.5px; min-width:96px; text-align:right}
+  .tbar .time{margin-left:auto}
   .small{color:var(--muted); font-size:12px}
   .filename{color:var(--accent); font-weight:600}
   .demos{gap:8px; align-items:center; margin-top:10px}
@@ -141,7 +146,8 @@
   .eqbar button.on{background:var(--accent); color:#06222e; border-color:var(--accent); font-weight:650}
   .eqcols{display:grid; grid-template-columns:repeat(5,1fr); gap:12px 14px; margin-top:14px}
   @media(max-width:780px){.eqcols{grid-template-columns:repeat(2,1fr)}}
-  .eqcol{display:flex; flex-direction:column; gap:11px}
+  /* each band boxed in its own (band-coloured) border so it's obvious which slider drives which EQ channel — colour set inline from the band's colour */
+  .eqcol{display:flex; flex-direction:column; gap:11px; border:1px solid var(--line); border-radius:9px; padding:10px 11px}
   .eqcol.off{opacity:.5}
   .eqcolh{display:flex; align-items:center; gap:6px; border-bottom:1px solid var(--line); padding-bottom:6px}
   .eqcolh .bn{font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.05em}

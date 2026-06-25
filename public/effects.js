@@ -28,7 +28,8 @@ function makeEQ(){
   const cycleMode=b=>{ b.mode=b.modes[(b.modes.indexOf(b.mode)+1)%b.modes.length]; applyBand(b); };
   // shelf: no Q · hp/lp: no gain · bell: both — dim+disable the N/A control (kept visible), like the modulator
   const dimCtrl=(c,na)=>{ if(c._wrap){ c._wrap.style.opacity=na?0.4:1; if(c._input)c._input.disabled=na; } };
-  const updateVis=b=>{ dimCtrl(b.gc, isPass(b.mode)); dimCtrl(b.qc, b.mode==='shelf'); };
+  const updateVis=b=>{ dimCtrl(b.gc, isPass(b.mode)); dimCtrl(b.qc, b.mode==='shelf');
+    if(b.invBtn) b.invBtn.disabled=isPass(b.mode); };   // nothing to invert when the band is a hp/lp cut filter
 
   const mkBand=(name,color,node,shelfType,modes,fr,frMin,frMax,frStep)=>{
     const b={name,color,node,enabled:true,shelfType,modes,mode:modes[0],freq:fr,gain:0,q:1};
@@ -117,9 +118,14 @@ function makeEQ(){
       const cols=document.createElement('div'); cols.className='eqcols';
       bands.forEach(b=>{
         const col=document.createElement('div'); col.className='eqcol'+(b.enabled?'':' off');
+        col.style.borderColor=b.color+'66'; col.style.background=b.color+'12';   // tint the box in the band's own colour so the slider→channel link is obvious
         const hd=document.createElement('div'); hd.className='eqcolh';
         const nm=document.createElement('span'); nm.className='bn'; nm.textContent=b.name; nm.style.color=b.color; hd.append(nm);
         const gap=document.createElement('span'); gap.style.flex='1'; hd.append(gap);
+        // invert: flip the sign of this band's gain (N/A for hp/lp cuts — disabled by updateVis)
+        const inv=document.createElement('button'); inv.className='bandbtn'; inv.textContent='±'; inv.title='Invert this band’s gain';
+        inv.onclick=()=>{ setCtrl(b.gc, clamp(-b.gain, b.gc.min, b.gc.max)); if(!playing)drawAll(); };
+        b.invBtn=inv; hd.append(inv);
         if(b.modes.length>1){
           const mode=document.createElement('button'); mode.className='bandbtn'; mode.textContent=LABEL[b.mode]; mode.title='Shape: Shelf / Bell / cut filter';
           mode.onclick=()=>{ cycleMode(b); mode.textContent=LABEL[b.mode]; updateVis(b); if(!playing)drawAll(); };
