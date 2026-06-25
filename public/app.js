@@ -187,18 +187,48 @@ function drawMeters(){
 }
 
 // ============================================================ file load
+// collapse the big dashed dropzone into a compact "replace" button once we have audio
+function setDropLoaded(){ const d=$('drop'); d.classList.add('loaded'); d.innerHTML='<b>↻</b> replace audio'; }
+
+let loading=false;   // guards against overlapping loads while a file is still decoding
+// lock the load-triggering controls (and transport) and flip the busy/spinner state
+function setLoading(on){
+  loading=on;
+  $('drop').classList.toggle('busy', on);
+  $('demo').disabled=on;
+  ['play','stop','seek'].forEach(id=>$(id).disabled = on ? true : !buffer);
+}
+const spinnerHTML=(verb,name)=>'<span class="spinner"></span> '+verb+' <span class="filename">'+esc(name)+'</span> …';
+
+// shared decode + wire-up for both local files and remote demo tracks
+async function useAudioBytes(bytes, name){
+  const buf=await ctx.decodeAudioData(bytes);
+  if(playing)stop();
+  buffer=buf; startOffset=0;
+  const layout=buf.numberOfChannels===2?'stereo':(buf.numberOfChannels===1?'mono → stereo':'multi-channel → stereo');
+  $('fileinfo').innerHTML='<span class="filename">'+esc(name)+'</span> · '+buf.numberOfChannels+' ch ('+layout+') · '+buf.sampleRate.toLocaleString()+' Hz · '+fmtT(buf.duration);
+  setDropLoaded(); updateSeek(0); drawAll();
+}
+
 async function loadFile(file){
-  ensureCtx();
-  const fi=$('fileinfo'); fi.style.display='block'; fi.innerHTML='Decoding <span class="filename">'+esc(file.name)+'</span> …';
+  if(loading)return;
+  ensureCtx(); setLoading(true);
+  const fi=$('fileinfo'); fi.style.display='block'; fi.innerHTML=spinnerHTML('Decoding',file.name);
+  try{ await useAudioBytes(await file.arrayBuffer(), file.name); }
+  catch(err){ fi.innerHTML='<span style="color:var(--bad)">Could not decode this file.</span> '+esc(String(err.message||err)); }
+  finally{ setLoading(false); }
+}
+
+// load a Creative-Commons / public-domain demo track streamed from archive.org (CORS-enabled)
+async function loadDemo(url, name){
+  if(loading)return;
+  ensureCtx(); setLoading(true);
+  const fi=$('fileinfo'); fi.style.display='block'; fi.innerHTML=spinnerHTML('Loading',name);
   try{
-    const buf=await ctx.decodeAudioData(await file.arrayBuffer());
-    if(playing)stop();
-    buffer=buf; startOffset=0;
-    const layout=buf.numberOfChannels===2?'stereo':(buf.numberOfChannels===1?'mono → stereo':'multi-channel → stereo');
-    fi.innerHTML='<span class="filename">'+esc(file.name)+'</span> · '+buf.numberOfChannels+' ch ('+layout+') · '+buf.sampleRate.toLocaleString()+' Hz · '+fmtT(buf.duration);
-    ['play','stop','seek'].forEach(id=>$(id).disabled=false);
-    updateSeek(0); drawAll();
-  }catch(err){ fi.innerHTML='<span style="color:var(--bad)">Could not decode this file.</span> '+esc(String(err.message||err)); }
+    const res=await fetch(url); if(!res.ok) throw new Error('HTTP '+res.status);
+    await useAudioBytes(await res.arrayBuffer(), name);
+  }catch(err){ fi.innerHTML='<span style="color:var(--bad)">Could not load this demo track.</span> '+esc(String(err.message||err)); }
+  finally{ setLoading(false); }
 }
 
 // ============================================================ helpers + wiring
@@ -331,6 +361,8 @@ addEventListener('keydown',e=>{ if(e.key==='Escape' && !$('addModal').hidden){ e
 // file
 $('drop').onclick=()=>$('file').click();
 $('file').onchange=()=>{ if($('file').files[0])loadFile($('file').files[0]); };
+// demo tracks — reset the picker after each choice so the same track can be re-loaded
+$('demo').onchange=e=>{ const o=e.target.selectedOptions[0], url=o&&o.value, name=o&&o.dataset.name; e.target.selectedIndex=0; if(url)loadDemo(url,name); };
 ['dragenter','dragover'].forEach(ev=>$('drop').addEventListener(ev,e=>{e.preventDefault();$('drop').classList.add('hot');}));
 ['dragleave','drop'].forEach(ev=>$('drop').addEventListener(ev,e=>{e.preventDefault();$('drop').classList.remove('hot');}));
 $('drop').addEventListener('drop',e=>{ const f=e.dataTransfer.files[0]; if(f)loadFile(f); });

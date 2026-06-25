@@ -55,6 +55,19 @@
             <input id="loop" type="checkbox" checked /> Loop
           </label>
         </div>
+        <div class="row demos">
+          <span class="small demolbl">No file? Try a demo</span>
+          <select id="demo" class="demosel" title="Load a free, Creative-Commons / public-domain track — streamed from the Internet Archive (archive.org)">
+            <option value="">choose a genre…</option>
+            <option value="https://archive.org/download/The_Open_Goldberg_Variations-11823/Kimiko_Ishizaka_-_01_-_Aria.mp3" data-name="Kimiko Ishizaka — Bach: Goldberg Variations, Aria">🎻 Classical · Bach “Goldberg Aria” — Kimiko Ishizaka</option>
+            <option value="https://archive.org/download/DWK123/ProleteR_-_01_-_April_Showers.mp3" data-name="ProleteR — April Showers">🎷 Jazz / Swing · ProleteR — April Showers</option>
+            <option value="https://archive.org/download/mtk140/mtk140-ST-01-csanca.mp3" data-name="ST — Csanca">🎛️ Electronic · ST — Csanca</option>
+            <option value="https://archive.org/download/pcr089EmilDavydov-Sketches/pcr089_01_emil_davydov_sketch_no1.mp3" data-name="Emil Davydov — Sketch No.1">🌌 Ambient · Emil Davydov — Sketch No.1</option>
+            <option value="https://archive.org/download/afm004_allmyfaults_neonoir/08crashedintoaspiralworld.mp3" data-name="all:my:faults — Crashed Into a Spiral World">🎸 Rock · all:my:faults — Spiral World</option>
+            <option value="https://archive.org/download/jamendo-001144/02.mp3" data-name="Binarpilot — You Can’t Stop Da Funk">🕺 Funk · Binarpilot — You Can’t Stop Da Funk</option>
+            <option value="https://archive.org/download/s27-043WeAreOne-Section27Netlabel/1-04Cedar.mp3" data-name="Section 27 — Cedar">🎤 Hip-Hop · Section 27 — Cedar</option>
+          </select>
+        </div>
         <input id="file" type="file" accept="audio/*" hidden />
         <div class="seek">
           <input id="seek" type="range" min="0" max="1000" value="0" disabled />

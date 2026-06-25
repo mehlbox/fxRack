@@ -41,6 +41,16 @@
     color:var(--muted); cursor:pointer; background:var(--panel2); transition:.15s; flex:1; min-width:240px}
   .drop.hot{border-color:var(--accent); color:var(--text); background:#1b2530}
   .drop b{color:var(--text)}
+  /* once a track is loaded the dropzone collapses to a small "replace" affordance so the file info gets the room */
+  .drop.loaded{flex:0 0 auto; min-width:0; padding:8px 12px; border-style:solid; font-size:12.5px; color:var(--muted)}
+  .drop.loaded:hover{border-color:var(--accent); color:var(--text)}
+  .drop.loaded b{color:var(--accent)}
+  /* while a track is decoding the dropzone is locked so it can't fire a second, overlapping load */
+  .drop.busy{pointer-events:none; opacity:.5}
+  /* loading animation shown in the Audio Player while a file/demo decodes */
+  .spinner{display:inline-block; width:13px; height:13px; vertical-align:-2px; margin-right:7px;
+    border:2px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation:spin .7s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
   button{background:var(--panel2); color:var(--text); border:1px solid var(--line);
     padding:8px 14px; border-radius:8px; font-size:13.5px; cursor:pointer; transition:.12s}
   button:hover:not(:disabled){border-color:var(--accent); color:#fff}
@@ -55,6 +65,13 @@
   .time{color:var(--muted); font-variant-numeric:tabular-nums; font-size:12.5px; min-width:96px; text-align:right}
   .small{color:var(--muted); font-size:12px}
   .filename{color:var(--accent); font-weight:600}
+  .demos{gap:8px; align-items:center; margin-top:10px}
+  .demolbl{white-space:nowrap}
+  .demosel{flex:1; min-width:0; background:var(--panel2); color:var(--text); border:1px solid var(--line);
+    border-radius:8px; padding:7px 10px; font-size:12.5px; cursor:pointer; transition:.12s}
+  .demosel:hover{border-color:var(--accent)}
+  .demosel:focus{outline:none; border-color:var(--accent)}
+  .demosel:disabled{opacity:.5; cursor:default}
 
   .palette{display:flex; flex-direction:column; gap:11px}
   .palgroup{display:flex; flex-direction:column; gap:7px}
@@ -67,12 +84,12 @@
   #chain{display:flex; flex-direction:column; gap:0}
   .arrow{align-self:center; color:var(--line); font-size:18px; line-height:1; margin:-2px 0}
   /* "+" insertion point between cards (and at top/bottom) — opens the Add-effect modal */
-  .insert{display:flex; align-items:center; gap:8px; padding:5px 2px; opacity:.45; transition:opacity .12s}
+  .insert{display:flex; align-items:center; gap:8px; padding:5px 2px; opacity:.9; transition:opacity .12s}
   .insert:hover{opacity:1}
   .ins-line{flex:1; height:1px; background:var(--line)}
-  .ins-btn{flex:none; width:24px; height:24px; padding:0; border-radius:50%; font-size:17px; line-height:1;
-    display:flex; align-items:center; justify-content:center; color:var(--muted); background:var(--panel2); border:1px solid var(--line)}
-  .insert:hover .ins-btn{border-color:var(--accent); color:var(--accent)}
+  .ins-btn{flex:none; width:24px; height:24px; padding:0; border-radius:50%; font-size:18px; font-weight:700; line-height:1;
+    display:flex; align-items:center; justify-content:center; color:var(--accent); background:var(--panel2); border:1px solid var(--accent); transition:.12s}
+  .insert:hover .ins-btn{background:var(--accent); color:#06222e; border-color:var(--accent); box-shadow:0 0 0 3px rgba(79,195,247,.18)}
   .card{background:var(--panel); border:1px solid var(--line); border-radius:12px; overflow:hidden}
   .card.bypassed{opacity:.55}
   .card.bypassed .body{filter:grayscale(.6)}
